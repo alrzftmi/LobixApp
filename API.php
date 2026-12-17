@@ -265,6 +265,79 @@ final class LBXOP_API {
         return false;
     }
 
+    /** Convert a validated HH:mm clock value to minutes after midnight. */
+    private static function time_to_minutes($value) {
+        $time = self::clean_time((string) $value);
+        if ($time === false) return false;
+        return ((int) substr($time, 0, 2) * 60) + (int) substr($time, 3, 2);
+    }
+
+    private static function minutes_to_time($minutes) {
+        $minutes = ((int) $minutes % 1440 + 1440) % 1440;
+        return sprintf('%02d:%02d', (int) floor($minutes / 60), $minutes % 60);
+    }
+
+    /** Business-day window is anchored to the opening date (e.g. 10:00–04:00). */
+    private static function work_window_minutes($product_id, $variation_id = 0) {
+        $start_raw = '';
+        $end_raw = '';
+        if ($variation_id) {
+            $start_raw = (string) get_post_meta((int) $variation_id, '_gamenet_work_start', true);
+            $end_raw = (string) get_post_meta((int) $variation_id, '_gamenet_work_end', true);
+        }
+        if ($start_raw === '') $start_raw = (string) get_post_meta((int) $product_id, '_gamenet_work_start', true);
+        if ($end_raw === '') $end_raw = (string) get_post_meta((int) $product_id, '_gamenet_work_end', true);
+        $start = self::time_to_minutes($start_raw);
+        $end = self::time_to_minutes($end_raw);
+        if ($start === false) $start = 600; // 10:00 default
+        if ($end === false) $end = 240;     // 04:00 default
+        if ($end <= $start) $end += 1440;
+        return array('start' => $start, 'end' => $end);
+    }
+
+    /** Map a wall-clock time onto the selected business date. */
+    private static function booking_start_minute($time, $work_start, $work_end) {
+        $minute = self::time_to_minutes($time);
+        if ($minute === false) return false;
+        if ($work_end > 1440 && $minute < $work_start) $minute += 1440;
+        return $minute;
+    }
+
+    private static function request_duration_minutes($request, $start_time, $fallback = array()) {
+        $raw_minutes = self::input($request, array('duration_minutes', 'minutes'), isset($fallback['duration_minutes']) ? $fallback['duration_minutes'] : null);
+        $end_raw = self::input($request, array('end_time', 'finish_time'), isset($fallback['end_time']) ? $fallback['end_time'] : null);
+        if ($raw_minutes !== null && $raw_minutes !== '' && is_numeric($raw_minutes)) {
+            $minutes = (int) $raw_minutes;
+        } elseif ($end_raw !== null && $end_raw !== '') {
+            $end_time = self::clean_time((string) $end_raw);
+            if ($end_time === false) return false;
+            $start_clock = self::time_to_minutes($start_time);
+            $end_clock = self::time_to_minutes($end_time);
+            if ($start_clock === false || $end_clock === false) return false;
+            $minutes = $end_clock - $start_clock;
+            if ($minutes <= 0) $minutes += 1440;
+            if (($end_clock % 15) !== 0) return false;
+        } else {
+            $raw_hours = self::input($request, array('hours', 'duration'), isset($fallback['hours']) ? $fallback['hours'] : 1);
+            if (!is_numeric($raw_hours)) return false;
+            $minutes = (int) round(((float) $raw_hours) * 60);
+        }
+        return ($minutes >= 15 && $minutes <= 1440 && ($minutes % 15) === 0) ? $minutes : false;
+    }
+
+    private static function row_start_minute($record) {
+        if (isset($record['start_minute']) && is_numeric($record['start_minute'])) return (int) $record['start_minute'];
+        $hour = self::row_hour($record);
+        return $hour === false ? false : ($hour * 60);
+    }
+
+    private static function row_end_minute($record) {
+        if (isset($record['end_minute']) && is_numeric($record['end_minute'])) return (int) $record['end_minute'];
+        $start = self::row_start_minute($record);
+        if ($start === false) return false;
+        return $start + 60;
+    }
+
     private static function clean_day_code($value) {
         $value = strtolower(trim((string) $value));
         $allowed = array('sat', 'sun', 'mon', 'tue', 'wed', 'thu', 'fri');
@@ -1847,9 +1920,12 @@ if (
         if (is_wp_error($product)) return $product;
         $date = self::clean_date((string) self::input($request, array('date_iso', 'date'), ''));
         $start = self::clean_time((string) self::input($request, array('start_time', 'time'), ''));
-        $hours = absint(self::input($request, 'hours', 1));
-        if (!$date || $start === false || $hours < 1 || $hours > 24) return self::fail('invalid_time_range', 'تاریخ، ساعت شروع و مدت معتبر الزامی است.', 422);
-        $start_hour = (int) substr($start, 0, 2); $end_hour = $start_hour + $hours;
+        $duration_minutes = self::request_duration_minutes($request, $start);
+        if (!$date || $start === false || $duration_minutes === false || (self::time_to_minutes($start) % 15) !== 0) return self::fail('invalid_time_range', 'تاریخ، ساعت شروع و پایان معتبر الزامی است.', 422);
+        $work = self::work_window_minutes($product_id);
+        $start_minute = self::booking_start_minute($start, $work['start'], $work['end']);
+        $end_minute = $start_minute + $duration_minutes;
+        $hours = $duration_minutes / 60;
         $manuals = self::get_manuals_authoritative($product_id);
         if (is_wp_error($manuals)) return $manuals;
         $online = self::online_bookings($product_id, $date, $date);
@@ -1865,36 +1941,43 @@ if (
                     $row_number = isset($row['system_number']) ? trim((string) $row['system_number']) : '';
                     $row_system_id = isset($row['system_id']) ? trim((string) $row['system_id']) : '';
                     $row_hour = self::row_hour($row);
-                    if ($row_hour === false || $row_hour < $start_hour || $row_hour >= $end_hour) continue;
+                    $row_start_minute = self::row_start_minute($row); $row_end_minute = self::row_end_minute($row);
+                    if ($row_start_minute === false || $row_end_minute === false || !self::times_overlap($start_minute, $duration_minutes, $row_start_minute, $row_end_minute - $row_start_minute)) continue;
                     $row_var = isset($row['var_id']) ? absint($row['var_id']) : (isset($row['variation_id']) ? absint($row['variation_id']) : 0);
                     $device_label = isset($device['label']) ? (string) $device['label'] : self::physical_system_label($device);
                     $same_variation = $row_var === (int) $device['variation_id'];
                     if (($same_variation && ($row_number === '' || self::system_numbers_match($row_number, $device_label))) || ($row_system_id !== '' && $row_system_id === $device['system_id'])) {
                         $conflict_start_hour = $row_hour; $conflict_hours = 1;
-                        $conflict = array('source' => 'manual', 'booking_id' => isset($row['id']) ? (string) $row['id'] : '', 'variation_id' => $row_var, 'hour' => $row_hour);
+                        $conflict = array('source' => 'manual', 'booking_id' => isset($row['id']) ? (string) $row['id'] : '', 'variation_id' => $row_var, 'hour' => $row_hour, 'start_minute' => $row_start_minute, 'end_minute' => $row_end_minute);
                         break;
                     }
                 }
                 if (!$conflict) foreach ($online as $booking) {
                     if (!self::online_booking_occupies_capacity($booking)) continue;
                     $row_number = isset($booking['system_number']) ? trim((string) $booking['system_number']) : '';
-                    $row_start = self::time_hour($booking['start_time']);
-                    if ($row_start === false || !self::times_overlap($start_hour, $hours, $row_start, $booking['hours'])) continue;
+                    $row_start = isset($booking['start_minute']) ? (int) $booking['start_minute'] : self::time_to_minutes($booking['start_time']);
+                    $row_duration = isset($booking['duration_minutes']) ? (int) $booking['duration_minutes'] : (int) round((float) $booking['hours'] * 60);
+                    if ($row_start === false || !self::times_overlap($start_minute, $duration_minutes, $row_start, $row_duration)) continue;
                     $device_label = isset($device['label']) ? (string) $device['label'] : self::physical_system_label($device);
                     $booking_variation = isset($booking['variation_id']) ? (int) $booking['variation_id'] : 0;
                     if ($booking_variation === (int) $device['variation_id'] && ($row_number === '' || self::system_numbers_match($row_number, $device_label))) {
                         $conflict_start_hour = $row_start; $conflict_hours = max(1, (int) $booking['hours']);
-                        $conflict = array('source' => 'online', 'order_id' => (int) $booking['order_id'], 'variation_id' => (int) $booking['variation_id'], 'start_time' => $booking['start_time']);
+                        $conflict = array('source' => 'online', 'order_id' => (int) $booking['order_id'], 'variation_id' => (int) $booking['variation_id'], 'start_time' => $booking['start_time'], 'start_minute' => $row_start, 'end_minute' => $row_start + $row_duration);
                         break;
                     }
                 }
                 if ($conflict) {
-                    $status = ($date === $now_date && $conflict_start_hour !== null && $conflict_start_hour <= $now_hour && ($conflict_start_hour + max(1, $conflict_hours)) > $now_hour) ? 'in_use' : 'reserved';
+                    $clock_now_minute = ((int) $now->format('H') * 60) + (int) $now->format('i');
+                    $conflict_start = isset($conflict['start_minute']) ? (int) $conflict['start_minute'] : ($conflict_start_hour !== null ? (int) round($conflict_start_hour * 60) : -1);
+                    $conflict_end = isset($conflict['end_minute']) ? (int) $conflict['end_minute'] : ($conflict_start + max(1, (int) round($conflict_hours * 60)));
+                    $tomorrow = (new DateTimeImmutable($date, wp_timezone()))->modify('+1 day')->format('Y-m-d');
+                    $now_business_minute = ($now_date === $date) ? $clock_now_minute : (($now_date === $tomorrow) ? $clock_now_minute + 1440 : -1);
+                    $status = ($now_business_minute >= 0 && $conflict_start >= 0 && $conflict_start <= $now_business_minute && $conflict_end > $now_business_minute) ? 'in_use' : 'reserved';
                 }
             }
             $out[] = array_merge($device, array('status' => $status, 'conflict' => $conflict));
         }
-        return self::ok(array('product_id' => (int) $product_id, 'date' => $date, 'start_time' => $start, 'hours' => $hours, 'devices' => $out, 'server_time' => self::now()->format('c')));
+        return self::ok(array('product_id' => (int) $product_id, 'date' => $date, 'start_time' => $start, 'hours' => $hours, 'duration_minutes' => $duration_minutes, 'end_time' => self::minutes_to_time(($start_minute + $duration_minutes) % 1440), 'devices' => $out, 'server_time' => self::now()->format('c')));
     }
 public static function public_booking_map_route($request) {
 
@@ -1932,18 +2015,13 @@ public static function public_booking_map_route($request) {
         (string) self::input($request, array('start_time', 'time'), '')
     );
 
-    $hours = absint(self::input($request, 'hours', 1));
-
-    if (!$date || $start === false || $hours < 1 || $hours > 24) {
-        return self::fail(
-            'invalid_time_range',
-            'تاریخ، ساعت شروع و مدت رزرو معتبر نیست.',
-            422
-        );
+    $duration_minutes = self::request_duration_minutes($request, $start);
+    if (!$date || $start === false || $duration_minutes === false || (self::time_to_minutes($start) % 15) !== 0) {
+        return self::fail('invalid_time_range', 'تاریخ، ساعت شروع و پایان رزرو معتبر نیست.', 422);
     }
-
-    $start_hour = (int) substr($start, 0, 2);
-    $end_hour = $start_hour + $hours;
+    $work = self::work_window_minutes($product_id);
+    $start_minute = self::booking_start_minute($start, $work['start'], $work['end']);
+    $hours = $duration_minutes / 60;
 
     // دریافت رزروهای واقعی؛ این اطلاعات فقط در سمت سرور استفاده می‌شوند.
     $manuals = self::get_manuals_authoritative($product_id);
@@ -2005,13 +2083,9 @@ public static function public_booking_map_route($request) {
                     continue;
                 }
 
-                $row_hour = self::row_hour($row);
-
-                if (
-                    $row_hour === false ||
-                    $row_hour < $start_hour ||
-                    $row_hour >= $end_hour
-                ) {
+                $row_start_minute = self::row_start_minute($row);
+                $row_end_minute = self::row_end_minute($row);
+                if ($row_start_minute === false || $row_end_minute === false || !self::times_overlap($start_minute, $duration_minutes, $row_start_minute, $row_end_minute - $row_start_minute)) {
                     continue;
                 }
 
@@ -2061,15 +2135,15 @@ public static function public_booking_map_route($request) {
                         continue;
                     }
 
-                    $row_start = self::time_hour($booking['start_time']);
+                    $row_start = isset($booking['start_minute']) ? (int) $booking['start_minute'] : self::time_to_minutes($booking['start_time']);
 
                     if (
                         $row_start === false ||
                         !self::times_overlap(
-                            $start_hour,
-                            $hours,
-                            $row_start,
-                            $booking['hours']
+                            $start_minute,
+                            $duration_minutes,
+                            (isset($booking['start_minute']) ? (int) $booking['start_minute'] : self::time_to_minutes($booking['start_time'])),
+                            (isset($booking['duration_minutes']) ? (int) $booking['duration_minutes'] : (int) round((float) $booking['hours'] * 60))
                         )
                     ) {
                         continue;
@@ -2126,6 +2200,8 @@ public static function public_booking_map_route($request) {
         'date'       => $date,
         'start_time' => $start,
         'hours'      => $hours,
+        'duration_minutes' => $duration_minutes,
+        'end_time' => self::minutes_to_time(($start_minute + $duration_minutes) % 1440),
         'devices'    => $safe_devices,
         'server_time' => self::now()->format('c'),
     ));
@@ -2362,14 +2438,20 @@ public static function public_booking_map_route($request) {
         return false;
     }
 
-    private static function expand_booking_rows($booking_id, $product_id, $normalized, $date, $day_code, $start_hour, $hours, $customer, $customer_id, $phone, $amount, $note) {
+    private static function expand_booking_rows($booking_id, $product_id, $normalized, $date, $day_code, $start_minute, $duration_minutes, $customer, $customer_id, $phone, $amount, $note) {
         $rows = array();
         $created_at = self::now()->format('c');
-        foreach ($normalized as $system) {
+        $start_minute = (int) $start_minute;
+        $end_minute = $start_minute + (int) $duration_minutes;
+        $first_hour = (int) floor($start_minute / 60);
+        $last_hour = (int) ceil($end_minute / 60);
+        foreach ($normalized as $system_index => $system) {
             $quantity = max(1, (int) $system['quantity']);
             for ($copy = 0; $copy < $quantity; $copy++) {
-                for ($offset = 0; $offset < $hours; $offset++) {
-                    $hour = $start_hour + $offset;
+                // Keep one row per occupied hour for the existing Windows client,
+                // while storing the exact interval once on every row.
+                for ($bucket = $first_hour; $bucket < $last_hour; $bucket++) {
+                    $hour = $bucket % 24;
                     $rows[] = array(
                         'id' => (string) $booking_id,
                         'product_id' => (int) $product_id,
@@ -2377,6 +2459,14 @@ public static function public_booking_map_route($request) {
                         'variation_id' => (int) $system['variation_id'],
                         'day_code' => (string) $day_code,
                         'hour' => (int) $hour,
+                        'unit_index' => (int) $copy,
+                        'selection_index' => (int) $system_index,
+                        'start_time' => self::minutes_to_time($start_minute),
+                        'end_time' => self::minutes_to_time($end_minute % 1440),
+                        'start_minute' => $start_minute,
+                        'end_minute' => $end_minute,
+                        'duration_minutes' => (int) $duration_minutes,
+                        'hours_decimal' => (float) $duration_minutes / 60,
                         'customer' => (string) $customer,
                         'customer_id' => (string) $customer_id,
                         'phone' => (string) $phone,
@@ -2519,38 +2609,26 @@ public static function public_booking_map_route($request) {
         return false;
     }
 
-    private static function booking_window($product, $date, $start_hour, $hours) {
+    private static function booking_window($product, $date, $start_time, $duration_minutes, $variation_id = 0) {
         $date = self::clean_date($date);
-        if (!$date) {
-            return self::fail('invalid_date', 'تاریخ رزرو معتبر نیست.', 422);
-        }
-        $start_hour = (int) $start_hour;
-        $hours = (int) $hours;
-        if ($start_hour < 0 || $start_hour > 23 || $hours < 1 || $hours > 24 || ($start_hour + $hours) > 24) {
+        if (!$date) return self::fail('invalid_date', 'تاریخ رزرو معتبر نیست.', 422);
+        $product_id = (int) $product->get_id();
+        $window = self::work_window_minutes($product_id, $variation_id);
+        $start_minute = self::booking_start_minute($start_time, $window['start'], $window['end']);
+        $duration_minutes = (int) $duration_minutes;
+        if ($start_minute === false || $duration_minutes < 15 || $duration_minutes > 1440 || $duration_minutes % 15 !== 0) {
             return self::fail('invalid_time_range', 'ساعت یا مدت رزرو معتبر نیست.', 422);
         }
-
-        $product_id = $product->get_id();
-        $work_start = self::time_hour((string) get_post_meta($product_id, '_gamenet_work_start', true));
-        $work_end = self::time_hour((string) get_post_meta($product_id, '_gamenet_work_end', true), true);
-        if ($work_start === false) {
-            $work_start = 8;
+        $end_minute = $start_minute + $duration_minutes;
+        if ($start_minute < $window['start'] || $end_minute > $window['end']) {
+            return self::fail('outside_work_hours', 'زمان انتخاب‌شده خارج از ساعت کاری گیمنت است.', 422, array('work_start' => self::minutes_to_time($window['start']), 'work_end' => self::minutes_to_time($window['end'] % 1440), 'start_time' => $start_time, 'end_time' => self::minutes_to_time($end_minute % 1440)));
         }
-        if ($work_end === false) {
-            $work_end = 24;
-        }
-        if ($work_end <= $work_start) {
-            return self::fail('invalid_work_hours', 'ساعت کاری گیمنت به‌درستی تنظیم نشده است.', 422);
-        }
-        if ($start_hour < $work_start || ($start_hour + $hours) > $work_end) {
-            return self::fail('outside_work_hours', 'زمان انتخاب‌شده خارج از ساعت کاری گیمنت است.', 422, array('work_start' => $work_start, 'work_end' => $work_end));
-        }
-
-        $start = new DateTimeImmutable($date . ' ' . sprintf('%02d:00:00', $start_hour), wp_timezone());
-        if ($start <= self::now()) {
-            return self::fail('booking_in_past', 'زمان شروع رزرو باید در آینده باشد.', 422);
-        }
-        return true;
+        $start_date = new DateTimeImmutable($date, wp_timezone());
+        if ($start_minute >= 1440) $start_date = $start_date->modify('+1 day');
+        $clock_minute = $start_minute % 1440;
+        $start = $start_date->setTime((int) floor($clock_minute / 60), $clock_minute % 60);
+        if ($start <= self::now()) return self::fail('booking_in_past', 'زمان شروع رزرو باید در آینده باشد.', 422);
+        return array('start_minute' => $start_minute, 'end_minute' => $end_minute, 'duration_minutes' => $duration_minutes, 'start_time' => self::minutes_to_time($start_minute), 'end_time' => self::minutes_to_time($end_minute % 1440), 'work_start' => $window['start'], 'work_end' => $window['end']);
     }
 
     private static function get_capacity($product_id, $variation_id, $variation_data = array()) {
@@ -2566,147 +2644,92 @@ public static function public_booking_map_route($request) {
         return count($systems);
     }
 
-    private static function reservations_for_hour($product_id, $variation_id, $date, $hour, $exclude_booking_id = '') {
-        // Read the manual reservation option once per product/request, not once per hour.
+    private static function reservations_for_interval($product_id, $variation_id, $date, $start_minute, $end_minute, $exclude_booking_id = '') {
         static $manual_cache = array();
         $cache_key = absint($product_id);
-        if (!array_key_exists($cache_key, $manual_cache)) {
-            $manual_cache[$cache_key] = self::get_manuals_authoritative($product_id);
-        }
+        if (!array_key_exists($cache_key, $manual_cache)) $manual_cache[$cache_key] = self::get_manuals_authoritative($product_id);
         $manuals = $manual_cache[$cache_key];
-        if (is_wp_error($manuals)) {
-            return $manuals;
+        if (is_wp_error($manuals)) return $manuals;
+        $reserved_ids = array();
+        foreach ($manuals as $record) {
+            if (!isset($record['id']) || (string) $record['id'] === (string) $exclude_booking_id) continue;
+            $row_var = isset($record['var_id']) ? absint($record['var_id']) : (isset($record['variation_id']) ? absint($record['variation_id']) : 0);
+            if ($row_var !== (int) $variation_id || !self::row_date_matches($record, $date)) continue;
+            $rs = self::row_start_minute($record); $re = self::row_end_minute($record);
+            if ($rs === false || $re === false || !self::times_overlap($start_minute, $end_minute - $start_minute, $rs, $re - $rs)) continue;
+            $unit = isset($record['unit_index']) ? (string) $record['unit_index'] : '0';
+            $selection = isset($record['selection_index']) ? (string) $record['selection_index'] : (isset($record['system_id']) ? (string) $record['system_id'] : (isset($record['system_number']) ? (string) $record['system_number'] : 'legacy'));
+            $id = (string) $record['id'] . '|' . $row_var . '|' . $selection . '|' . $unit;
+            $reserved_ids[$id] = 1;
         }
         $reserved = 0;
-        foreach ($manuals as $record) {
-            if (!isset($record['id']) || (string) $record['id'] === (string) $exclude_booking_id) {
-                continue;
-            }
-            $row_var = isset($record['var_id']) ? absint($record['var_id']) : (isset($record['variation_id']) ? absint($record['variation_id']) : 0);
-            if ($row_var !== (int) $variation_id || !self::row_date_matches($record, $date)) {
-                continue;
-            }
-            if (self::row_hour($record) === (int) $hour) {
-                $reserved++;
-            }
-        }
+        foreach ($reserved_ids as $count) $reserved += $count;
         $online = self::online_bookings($product_id, $date, $date);
         foreach ($online as $booking) {
-            if (!self::online_booking_occupies_capacity($booking)) {
-                continue;
-            }
-            if ((int) $booking['variation_id'] !== (int) $variation_id) {
-                continue;
-            }
-            $start = self::time_hour($booking['start_time']);
-            if ($start === false) {
-                continue;
-            }
-            $duration = max(1, (int) $booking['hours']);
-            if ((int) $hour >= $start && (int) $hour < ($start + $duration)) {
-                $reserved += max(1, (int) $booking['quantity']);
-            }
+            if (!self::online_booking_occupies_capacity($booking) || (int) $booking['variation_id'] !== (int) $variation_id) continue;
+            $bs = isset($booking['start_minute']) ? (int) $booking['start_minute'] : self::time_to_minutes($booking['start_time']);
+            $bd = isset($booking['duration_minutes']) ? (int) $booking['duration_minutes'] : max(15, (int) round(((float) $booking['hours']) * 60));
+            if ($bs !== false && self::times_overlap($start_minute, $end_minute - $start_minute, $bs, $bd)) $reserved += max(1, (int) $booking['quantity']);
         }
         return $reserved;
     }
 
-    private static function validate_capacity($product_id, $quantity_map, $variation_data, $date, $start_hour, $end_hour, $exclude_booking_id = '') {
+    private static function reservations_for_hour($product_id, $variation_id, $date, $hour, $exclude_booking_id = '') {
+        return self::reservations_for_interval($product_id, $variation_id, $date, ((int) $hour) * 60, (((int) $hour) + 1) * 60, $exclude_booking_id);
+    }
+
+    private static function validate_capacity($product_id, $quantity_map, $variation_data, $date, $start_minute, $end_minute, $exclude_booking_id = '') {
         foreach ($quantity_map as $variation_id => $quantity) {
-            $variation_id = (int) $variation_id;
-            $quantity = (int) $quantity;
-            if ($quantity < 1) {
-                continue;
-            }
+            $variation_id = (int) $variation_id; $quantity = (int) $quantity;
+            if ($quantity < 1) continue;
             $capacity = self::get_capacity($product_id, $variation_id, $variation_data);
-            if ($capacity < 1) {
-                return self::fail('capacity_not_configured', 'ظرفیت این سرویس تنظیم نشده است.', 422, array('variation_id' => $variation_id));
-            }
-            for ($hour = (int) $start_hour; $hour < (int) $end_hour; $hour++) {
-                $reserved = self::reservations_for_hour($product_id, $variation_id, $date, $hour, $exclude_booking_id);
-                if (is_wp_error($reserved)) {
-                    return $reserved;
-                }
+            if ($capacity < 1) return self::fail('capacity_not_configured', 'ظرفیت این سرویس تنظیم نشده است.', 422, array('variation_id' => $variation_id));
+            for ($minute = (int) $start_minute; $minute < (int) $end_minute; $minute += 15) {
+                $slice_end = min($minute + 15, (int) $end_minute);
+                $reserved = self::reservations_for_interval($product_id, $variation_id, $date, $minute, $slice_end, $exclude_booking_id);
+                if (is_wp_error($reserved)) return $reserved;
                 if (((int) $reserved + $quantity) > $capacity) {
-                    return self::fail('capacity_full', 'ظرفیت این سرویس در یکی از ساعت‌های انتخاب‌شده تکمیل است.', 409, array(
-                        'variation_id' => $variation_id,
-                        'date' => $date,
-                        'hour' => $hour,
-                        'capacity' => $capacity,
-                        'reserved' => (int) $reserved,
-                        'requested' => $quantity,
-                        'available' => max(0, $capacity - (int) $reserved),
-                    ));
+                    return self::fail('capacity_full', 'ظرفیت این سرویس در بازه انتخاب‌شده تکمیل است.', 409, array('variation_id' => $variation_id, 'date' => $date, 'time' => self::minutes_to_time($minute), 'capacity' => $capacity, 'reserved' => (int) $reserved, 'requested' => $quantity, 'available' => max(0, $capacity - (int) $reserved)));
                 }
             }
         }
         return true;
     }
 
-    private static function times_overlap($a_start, $a_hours, $b_start, $b_hours) {
+    private static function times_overlap($a_start, $a_duration, $b_start, $b_duration) {
         $a_start = (int) $a_start;
         $b_start = (int) $b_start;
-        $a_end = $a_start + max(1, (int) $a_hours);
-        $b_end = $b_start + max(1, (int) $b_hours);
+        $a_end = $a_start + max(1, (int) $a_duration);
+        $b_end = $b_start + max(1, (int) $b_duration);
         return $a_start < $b_end && $b_start < $a_end;
     }
 
-    private static function check_device_conflicts($product_id, $normalized, $date, $start_hour, $hours, $exclude_booking_id = '') {
+    private static function check_device_conflicts($product_id, $normalized, $date, $start_minute, $duration_minutes, $exclude_booking_id = '') {
         $manuals = self::get_manuals_authoritative($product_id);
-        if (is_wp_error($manuals)) {
-            return $manuals;
-        }
+        if (is_wp_error($manuals)) return $manuals;
         $online = self::online_bookings($product_id, $date, $date);
-        $end_hour = (int) $start_hour + (int) $hours;
+        $end_minute = (int) $start_minute + (int) $duration_minutes;
         foreach ($normalized as $selected) {
-            $var_id = (int) $selected['variation_id'];
-            $selected_system = (string) $selected['system_number'];
+            $var_id = (int) $selected['variation_id']; $selected_system = (string) $selected['system_number'];
             foreach ($manuals as $record) {
-                if (empty($record['id']) || (string) $record['id'] === (string) $exclude_booking_id) {
-                    continue;
-                }
+                if (empty($record['id']) || (string) $record['id'] === (string) $exclude_booking_id) continue;
                 $row_var = isset($record['var_id']) ? absint($record['var_id']) : (isset($record['variation_id']) ? absint($record['variation_id']) : 0);
-                if ($row_var !== $var_id || !self::row_date_matches($record, $date)) {
-                    continue;
-                }
-                $row_hour = self::row_hour($record);
-                if ($row_hour === false || $row_hour < $start_hour || $row_hour >= $end_hour) {
-                    continue;
-                }
+                if ($row_var !== $var_id || !self::row_date_matches($record, $date)) continue;
+                $row_start = self::row_start_minute($record); $row_end = self::row_end_minute($record);
+                if ($row_start === false || $row_end === false || !self::times_overlap($start_minute, $duration_minutes, $row_start, $row_end - $row_start)) continue;
                 $existing_system = isset($record['system_number']) ? trim((string) $record['system_number']) : '';
                 $selected_id = isset($selected['system_id']) ? trim((string) $selected['system_id']) : '';
                 $existing_id = isset($record['system_id']) ? trim((string) $record['system_id']) : '';
-                // Exact IDs are authoritative. Older records fall back to the full category-number label.
-                $same_device = ($selected_id !== '' && $existing_id !== '')
-                    ? hash_equals($selected_id, $existing_id)
-                    : self::system_numbers_match($existing_system, $selected_system);
-                // Legacy bookings without device metadata reserve an unknown physical device.
-                if ($selected_system === '' || $existing_system === '' || $same_device) {
-                    return self::fail('device_conflict', 'این دستگاه در بازه انتخاب‌شده قبلاً رزرو شده است.', 409, array(
-                        'source' => 'manual', 'booking_id' => (string) $record['id'], 'variation_id' => $var_id,
-                        'system_number' => $selected_system !== '' ? $selected_system : $existing_system,
-                        'date' => $date, 'hour' => (int) $row_hour,
-                    ));
-                }
+                $same_device = ($selected_id !== '' && $existing_id !== '') ? hash_equals($selected_id, $existing_id) : self::system_numbers_match($existing_system, $selected_system);
+                if ($selected_system === '' || $existing_system === '' || $same_device) return self::fail('device_conflict', 'این دستگاه در بازه انتخاب‌شده قبلاً رزرو شده است.', 409, array('source' => 'manual', 'booking_id' => (string) $record['id'], 'variation_id' => $var_id, 'system_number' => $selected_system !== '' ? $selected_system : $existing_system, 'date' => $date, 'start_time' => self::minutes_to_time($row_start)));
             }
             foreach ($online as $booking) {
-                if (!self::online_booking_occupies_capacity($booking)) {
-                    continue;
-                }
-                if ((int) $booking['variation_id'] !== $var_id) {
-                    continue;
-                }
-                $online_start = self::time_hour($booking['start_time']);
-                if ($online_start === false || !self::times_overlap($start_hour, $hours, $online_start, $booking['hours'])) {
-                    continue;
-                }
+                if (!self::online_booking_occupies_capacity($booking) || (int) $booking['variation_id'] !== $var_id) continue;
+                $online_start = isset($booking['start_minute']) ? (int) $booking['start_minute'] : self::time_to_minutes($booking['start_time']);
+                $online_duration = isset($booking['duration_minutes']) ? (int) $booking['duration_minutes'] : max(15, (int) round((float) $booking['hours'] * 60));
+                if ($online_start === false || !self::times_overlap($start_minute, $duration_minutes, $online_start, $online_duration)) continue;
                 $online_system = isset($booking['system_number']) ? trim((string) $booking['system_number']) : '';
-                if ($selected_system === '' || $online_system === '' || $online_system === $selected_system) {
-                    return self::fail('device_conflict', 'این دستگاه در بازه انتخاب‌شده از طریق سایت رزرو شده است.', 409, array(
-                        'source' => 'online', 'order_id' => (int) $booking['order_id'], 'variation_id' => $var_id,
-                        'system_number' => $selected_system !== '' ? $selected_system : $online_system,
-                        'date' => $date, 'start_time' => $booking['start_time'],
-                    ));
-                }
+                if ($selected_system === '' || $online_system === '' || self::system_numbers_match($online_system, $selected_system)) return self::fail('device_conflict', 'این دستگاه در بازه انتخاب‌شده از طریق سایت رزرو شده است.', 409, array('source' => 'online', 'order_id' => (int) $booking['order_id'], 'variation_id' => $var_id, 'system_number' => $selected_system !== '' ? $selected_system : $online_system, 'date' => $date, 'start_time' => $booking['start_time']));
             }
         }
         return true;
@@ -2763,14 +2786,13 @@ public static function public_booking_map_route($request) {
                 if ($start_time === false) {
                     continue;
                 }
+                $raw_minutes = $item->get_meta('_lx_duration_minutes', true);
                 $raw_hours = $item->get_meta('_lx_hours', true);
-                $hours = self::normalize_hours($raw_hours);
-                if (is_array($hours)) {
-                    $hours = count($hours);
-                }
-                if ($hours === false || $hours < 1) {
-                    $hours = 1;
-                }
+                $duration_minutes = (is_numeric($raw_minutes) && (int) $raw_minutes > 0) ? (int) $raw_minutes : (is_numeric($raw_hours) ? (int) round((float) $raw_hours * 60) : 60);
+                if ($duration_minutes < 15 || $duration_minutes > 1440) $duration_minutes = 60;
+                $work_window = self::work_window_minutes($product_id, (int) $item->get_variation_id());
+                $start_minute = self::booking_start_minute($start_time, $work_window['start'], $work_window['end']);
+                if ($start_minute === false) continue;
                 $variation_id = (int) $item->get_variation_id();
                 $system_number = $item->get_meta('_lx_system_number', true);
                 if ($system_number === '' || $system_number === null) {
@@ -2793,7 +2815,10 @@ public static function public_booking_map_route($request) {
                     'date' => $date,
                     'date_iso' => $date,
                     'start_time' => $start_time,
-                    'hours' => (int) $hours,
+                    'hours' => (float) $duration_minutes / 60,
+                    'duration_minutes' => (int) $duration_minutes,
+                    'start_minute' => (int) $start_minute,
+                    'end_minute' => (int) ($start_minute + $duration_minutes),
                     'quantity' => max(1, (int) $item->get_quantity()),
                     'system_number' => is_scalar($system_number) ? (string) $system_number : '',
                     'game_id' => (int) $game_id,
@@ -3114,46 +3139,28 @@ public static function public_booking_map_route($request) {
     private static function booking_fields($request, $fallback = array()) {
         $date_raw = self::input($request, array('date_iso', 'date', 'booking_date'), isset($fallback['date_iso']) ? $fallback['date_iso'] : '');
         $date = self::clean_date((string) $date_raw);
-        $start_raw = self::input($request, array('start_time', 'start_hour', 'hour'), isset($fallback['start_hour']) ? $fallback['start_hour'] : '');
+        $start_raw = self::input($request, array('start_time', 'start_hour', 'hour'), isset($fallback['start_time']) ? $fallback['start_time'] : (isset($fallback['start_hour']) ? $fallback['start_hour'] : ''));
         $start_time = self::clean_time((string) $start_raw);
-        $hours_raw = self::input($request, array('hours', 'duration'), isset($fallback['hours']) ? $fallback['hours'] : 1);
-        $hours = self::normalize_hours($hours_raw);
-        if (is_array($hours)) {
-            $hours = count($hours);
-        }
-        if ($hours === false) {
-            $hours = 0;
-        }
+        $duration_minutes = self::request_duration_minutes($request, $start_time, $fallback);
         $customer = sanitize_text_field((string) self::input($request, array('customer', 'customer_name', 'name'), isset($fallback['customer']) ? $fallback['customer'] : ''));
         $customer_id = sanitize_text_field((string) self::input($request, array('customer_id', 'national_id'), isset($fallback['customer_id']) ? $fallback['customer_id'] : ''));
         $phone = sanitize_text_field((string) self::input($request, array('phone', 'customer_phone'), isset($fallback['phone']) ? $fallback['phone'] : ''));
         $note = sanitize_textarea_field((string) self::input($request, array('note', 'description'), isset($fallback['note']) ? $fallback['note'] : ''));
         $amount = self::format_amount(self::input($request, array('amount', 'price', 'total'), isset($fallback['amount']) ? $fallback['amount'] : 0));
-        if (!$date) {
-            return self::fail('invalid_date', 'تاریخ رزرو معتبر نیست.', 422);
-        }
-        if ($start_time === false) {
-            return self::fail('invalid_start_time', 'ساعت شروع رزرو معتبر نیست.', 422);
-        }
-        if (!is_int($hours) || $hours < 1 || $hours > 24) {
-            return self::fail('invalid_hours', 'مدت رزرو باید بین ۱ تا ۲۴ ساعت باشد.', 422);
-        }
-        $start_hour = (int) substr($start_time, 0, 2);
-        if (($start_hour + $hours) > 24) {
-            return self::fail('invalid_time_range', 'رزرو نمی‌تواند از نیمه‌شب عبور کند.', 422);
-        }
-        if ($customer === '') {
-            return self::fail('missing_customer', 'نام مشتری الزامی است.', 422);
-        }
-        if ($phone !== '' && !preg_match('/^[0-9+()\-\s]{5,25}$/', $phone)) {
-            return self::fail('invalid_phone', 'شماره تماس معتبر نیست.', 422);
-        }
+        if (!$date) return self::fail('invalid_date', 'تاریخ رزرو معتبر نیست.', 422);
+        if ($start_time === false || (self::time_to_minutes($start_time) % 15) !== 0) return self::fail('invalid_start_time', 'ساعت شروع باید روی دقیقه‌های ۰۰، ۱۵، ۳۰ یا ۴۵ باشد.', 422);
+        if ($duration_minutes === false) return self::fail('invalid_duration', 'مدت رزرو یا ساعت پایان معتبر نیست؛ ساعت پایان باید روی دقیقه‌های ۰۰، ۱۵، ۳۰ یا ۴۵ باشد.', 422);
+        if ($customer === '') return self::fail('missing_customer', 'نام مشتری الزامی است.', 422);
+        if ($phone !== '' && !preg_match('/^[0-9+()\-\s]{5,25}$/', $phone)) return self::fail('invalid_phone', 'شماره تماس معتبر نیست.', 422);
+        $start_clock = self::time_to_minutes($start_time);
+        $end_clock = $start_clock + $duration_minutes;
         return array(
             'date' => $date,
             'start_time' => $start_time,
-            'start_hour' => $start_hour,
-            'hours' => $hours,
-            'end_hour' => $start_hour + $hours,
+            'duration_minutes' => $duration_minutes,
+            'start_clock_minute' => $start_clock,
+            'end_time' => self::minutes_to_time($end_clock),
+            'hours' => $duration_minutes / 60,
             'customer' => $customer,
             'customer_id' => $customer_id,
             'phone' => $phone,
@@ -3194,7 +3201,7 @@ public static function public_booking_map_route($request) {
         if (self::booking_disabled($product)) {
             return self::fail('booking_disabled', 'ثبت رزرو برای این گیمنت غیرفعال است.', 409);
         }
-        $window = self::booking_window($product, $fields['date'], $fields['start_hour'], $fields['hours']);
+        $window = self::booking_window($product, $fields['date'], $fields['start_time'], $fields['duration_minutes']);
         if (is_wp_error($window)) {
             return $window;
         }
@@ -3227,11 +3234,11 @@ public static function public_booking_map_route($request) {
             if ($replay !== false) {
                 return $replay;
             }
-            $capacity = self::validate_capacity($product_id, self::quantity_map_from_normalized($normalized), $var_data, $fields['date'], $fields['start_hour'], $fields['end_hour']);
+            $capacity = self::validate_capacity($product_id, self::quantity_map_from_normalized($normalized), $var_data, $fields['date'], $window['start_minute'], $window['end_minute']);
             if (is_wp_error($capacity)) {
                 return $capacity;
             }
-            $conflicts = self::check_device_conflicts($product_id, $normalized, $fields['date'], $fields['start_hour'], $fields['hours']);
+            $conflicts = self::check_device_conflicts($product_id, $normalized, $fields['date'], $window['start_minute'], $fields['duration_minutes']);
             if (is_wp_error($conflicts)) {
                 return $conflicts;
             }
@@ -3243,7 +3250,7 @@ public static function public_booking_map_route($request) {
             $booking_id = self::new_manual_id();
             $new_rows = self::expand_booking_rows(
                 $booking_id, $product_id, $normalized, $fields['date'], self::day_code_from_date($fields['date']),
-                $fields['start_hour'], $fields['hours'], $fields['customer'], $fields['customer_id'],
+                $window['start_minute'], $fields['duration_minutes'], $fields['customer'], $fields['customer_id'],
                 $fields['phone'], $fields['amount'], $fields['note']
             );
             $saved = self::save_manuals($product_id, array_merge($old_records, $new_rows));
@@ -3260,7 +3267,9 @@ public static function public_booking_map_route($request) {
                     'product_id' => (int) $product_id,
                     'date_iso' => $fields['date'],
                     'start_time' => $fields['start_time'],
-                    'hours' => (int) $fields['hours'],
+                    'hours' => (float) $fields['hours'],
+                    'duration_minutes' => (int) $fields['duration_minutes'],
+                    'end_time' => $fields['end_time'],
                     'systems' => $normalized,
                 ),
             );
@@ -3348,8 +3357,8 @@ public static function public_booking_map_route($request) {
             sort($old_hours, SORT_NUMERIC);
             $fallback = array(
                 'date_iso' => isset($first['date_iso']) ? $first['date_iso'] : '',
-                'start_hour' => $old_hours ? min($old_hours) : (isset($first['hour']) ? $first['hour'] : ''),
-                'hours' => $old_hours ? count($old_hours) : 1,
+                'start_time' => isset($first['start_time']) ? $first['start_time'] : (isset($first['hour']) ? sprintf('%02d:00', (int) $first['hour']) : ''),
+                'duration_minutes' => isset($first['duration_minutes']) ? (int) $first['duration_minutes'] : (count($old_hours) ? count($old_hours) * 60 : 60),
                 'customer' => isset($first['customer']) ? $first['customer'] : '',
                 'customer_id' => isset($first['customer_id']) ? $first['customer_id'] : '',
                 'phone' => isset($first['phone']) ? $first['phone'] : '',
@@ -3363,7 +3372,7 @@ public static function public_booking_map_route($request) {
             if (self::booking_disabled($product)) {
                 return self::fail('booking_disabled', 'ثبت رزرو برای این گیمنت غیرفعال است.', 409);
             }
-            $window = self::booking_window($product, $fields['date'], $fields['start_hour'], $fields['hours']);
+            $window = self::booking_window($product, $fields['date'], $fields['start_time'], $fields['duration_minutes']);
             if (is_wp_error($window)) {
                 return $window;
             }
@@ -3382,11 +3391,11 @@ public static function public_booking_map_route($request) {
                 return $normalized_result;
             }
             $normalized = $normalized_result['normalized'];
-            $capacity = self::validate_capacity($product_id, self::quantity_map_from_normalized($normalized), $var_data, $fields['date'], $fields['start_hour'], $fields['end_hour'], $booking_id);
+            $capacity = self::validate_capacity($product_id, self::quantity_map_from_normalized($normalized), $var_data, $fields['date'], $window['start_minute'], $window['end_minute'], $booking_id);
             if (is_wp_error($capacity)) {
                 return $capacity;
             }
-            $conflicts = self::check_device_conflicts($product_id, $normalized, $fields['date'], $fields['start_hour'], $fields['hours'], $booking_id);
+            $conflicts = self::check_device_conflicts($product_id, $normalized, $fields['date'], $window['start_minute'], $fields['duration_minutes'], $booking_id);
             if (is_wp_error($conflicts)) {
                 return $conflicts;
             }
@@ -3399,7 +3408,7 @@ public static function public_booking_map_route($request) {
             }
             $new_rows = self::expand_booking_rows(
                 $booking_id, $product_id, $normalized, $fields['date'], self::day_code_from_date($fields['date']),
-                $fields['start_hour'], $fields['hours'], $fields['customer'], $fields['customer_id'],
+                $window['start_minute'], $fields['duration_minutes'], $fields['customer'], $fields['customer_id'],
                 $fields['phone'], $fields['amount'], $fields['note']
             );
             $saved = self::save_manuals($product_id, array_merge($remaining, $new_rows));
@@ -3414,7 +3423,9 @@ public static function public_booking_map_route($request) {
                 'product_id' => (int) $product_id,
                 'date_iso' => $fields['date'],
                 'start_time' => $fields['start_time'],
-                'hours' => (int) $fields['hours'],
+                'hours' => (float) $fields['hours'],
+                    'duration_minutes' => (int) $fields['duration_minutes'],
+                    'end_time' => $fields['end_time'],
                 'systems' => $normalized,
             ));
         } finally {
@@ -3585,10 +3596,13 @@ public static function public_booking_map_route($request) {
                 'date_iso' => (string) $group['date_iso'],
                 'date' => (string) $group['date_iso'],
                 'day_code' => isset($first['day_code']) ? (string) $first['day_code'] : self::day_code_from_date($group['date_iso']),
-                'start_time' => sprintf('%02d:00', $start_hour),
+                'start_time' => isset($first['start_time']) ? (string) $first['start_time'] : sprintf('%02d:00', $start_hour),
                 'start_hour' => $start_hour,
+                'end_time' => isset($first['end_time']) ? (string) $first['end_time'] : '',
+                'duration_minutes' => isset($first['duration_minutes']) ? (int) $first['duration_minutes'] : (count($hours) * 60),
+                'hours_decimal' => isset($first['hours_decimal']) ? (float) $first['hours_decimal'] : (float) count($hours),
                 'hours' => $hours,
-                'duration' => count($hours),
+                'duration' => isset($first['duration_minutes']) ? ((float) $first['duration_minutes'] / 60) : count($hours),
                 'customer' => isset($first['customer']) ? (string) $first['customer'] : '',
                 'customer_id' => isset($first['customer_id']) ? (string) $first['customer_id'] : '',
                 'phone' => isset($first['phone']) ? (string) $first['phone'] : '',
@@ -3677,80 +3691,52 @@ public static function public_booking_map_route($request) {
 
     public static function availability_endpoint($request) {
         $user = self::require_operator($request);
-        if (is_wp_error($user)) {
-            return $user;
-        }
+        if (is_wp_error($user)) return $user;
         $product_id = self::request_product_id($request);
         $product = self::require_product_access($user, $product_id);
-        if (is_wp_error($product)) {
-            return $product;
-        }
+        if (is_wp_error($product)) return $product;
         $date = self::clean_date((string) self::input($request, array('date_iso', 'date', 'booking_date'), ''));
-        if (!$date) {
-            return self::fail('invalid_date', 'تاریخ برای بررسی ظرفیت الزامی و باید معتبر باشد.', 422);
-        }
+        if (!$date) return self::fail('invalid_date', 'تاریخ برای بررسی ظرفیت الزامی و باید معتبر باشد.', 422);
         $variation_id = absint(self::input($request, array('variation_id', 'var_id'), 0));
         $var_data = self::variation_map($product);
-        if (!array_key_exists($variation_id, $var_data)) {
-            return self::fail('invalid_variation', 'سرویس انتخاب‌شده متعلق به این گیمنت نیست.', 422, array('variation_id' => $variation_id));
-        }
+        if (!array_key_exists($variation_id, $var_data)) return self::fail('invalid_variation', 'سرویس انتخاب‌شده متعلق به این گیمنت نیست.', 422, array('variation_id' => $variation_id));
         $exclude = self::request_booking_id($request);
         $variant = $var_data[$variation_id];
-        $meta_id = $variation_id ? $variation_id : $product_id;
-        $work_start = self::time_hour((string) get_post_meta($meta_id, '_gamenet_work_start', true));
-        $work_end = self::time_hour((string) get_post_meta($meta_id, '_gamenet_work_end', true), true);
-        if ($work_start === false) {
-            $work_start = self::time_hour((string) get_post_meta($product_id, '_gamenet_work_start', true));
-        }
-        if ($work_end === false) {
-            $work_end = self::time_hour((string) get_post_meta($product_id, '_gamenet_work_end', true), true);
-        }
-        if ($work_start === false) {
-            $work_start = 8;
-        }
-        if ($work_end === false) {
-            $work_end = 24;
-        }
-        if ($work_end <= $work_start) {
-            return self::fail('invalid_work_hours', 'ساعت کاری سرویس به‌درستی تنظیم نشده است.', 422);
-        }
+        $window = self::work_window_minutes($product_id, $variation_id);
         $capacity = self::get_capacity($product_id, $variation_id, $var_data);
         $slots = array();
-        for ($hour = $work_start; $hour < $work_end; $hour++) {
-            $reserved = self::reservations_for_hour($product_id, $variation_id, $date, $hour, $exclude);
-            if (is_wp_error($reserved)) {
-                return $reserved;
-            }
+        for ($minute = $window['start']; $minute < $window['end']; $minute += 15) {
+            $reserved = self::reservations_for_interval($product_id, $variation_id, $date, $minute, $minute + 15, $exclude);
+            if (is_wp_error($reserved)) return $reserved;
             $available = max(0, $capacity - (int) $reserved);
-            $slots[] = array(
-                'hour' => (int) $hour,
-                'time' => sprintf('%02d:00', $hour),
-                'capacity' => (int) $capacity,
-                'reserved' => (int) $reserved,
-                'available' => $available,
-                'bookable' => $available > 0 && !self::booking_disabled($product),
-            );
+            $slots[] = array('hour' => (int) floor(($minute % 1440) / 60), 'minute' => (int) ($minute % 60), 'time' => self::minutes_to_time($minute), 'capacity' => (int) $capacity, 'reserved' => (int) $reserved, 'available' => $available, 'bookable' => $available > 0 && !self::booking_disabled($product));
+        }
+        // Legacy hourly projection remains available to the installed Windows client.
+        $legacy_hours = array();
+        $first_hour = (int) floor($window['start'] / 60);
+        $last_hour = (int) ceil($window['end'] / 60);
+        for ($hour_index = $first_hour; $hour_index < $last_hour; $hour_index++) {
+            $hour_minute = $hour_index * 60;
+            $reserved = self::reservations_for_interval($product_id, $variation_id, $date, $hour_minute, min($hour_minute + 60, $window['end']), $exclude);
+            if (is_wp_error($reserved)) return $reserved;
+            $available = max(0, $capacity - (int) $reserved);
+            $legacy_hours[] = array('hour' => $hour_index % 24, 'time' => self::minutes_to_time($hour_minute), 'capacity' => (int) $capacity, 'reserved' => (int) $reserved, 'available' => $available, 'bookable' => $available > 0 && !self::booking_disabled($product));
         }
         $availability_data = array(
-            'product_id' => (int) $product_id,
-            'variation_id' => (int) $variation_id,
-            'date' => $date,
-            'date_iso' => $date,
+            'product_id' => (int) $product_id, 'variation_id' => (int) $variation_id,
+            'date' => $date, 'date_iso' => $date,
             'system_numbers' => isset($variant['system_numbers']) ? $variant['system_numbers'] : array(),
             'games' => isset($variant['games']) ? $variant['games'] : array(),
             'capacity' => (int) $capacity,
-            'work_start' => (int) $work_start,
-            'work_end' => (int) $work_end,
-            'slots' => $slots,
-            'hours' => $slots,
+            'work_start' => (int) floor($window['start'] / 60),
+            'work_end' => (int) ceil($window['end'] / 60),
+            'work_start_time' => self::minutes_to_time($window['start']),
+            'work_end_time' => self::minutes_to_time($window['end'] % 1440),
+            'work_start_minute' => (int) $window['start'],
+            'work_end_minute' => (int) $window['end'],
+            'slots' => $slots, 'hours' => $legacy_hours,
         );
-
-        // Compatibility: the Windows client reads `Availability`; retain the
-        // root-level fields for any older client that expects them there.
-        return self::ok(array_merge(
-            $availability_data,
-            array('availability' => $availability_data)
-        ));
+        return self::ok(array_merge($availability_data, array('availability' => $availability_data)));
     }
 }
 
