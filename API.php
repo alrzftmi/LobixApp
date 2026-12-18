@@ -277,16 +277,15 @@ final class LBXOP_API {
         return sprintf('%02d:%02d', (int) floor($minutes / 60), $minutes % 60);
     }
 
-    /** Business-day window is anchored to the opening date (e.g. 10:00–04:00). */
+    /**
+     * Business-day window is always owned by the gamenet product.
+     * All variations/systems share the same opening hours; variation metadata
+     * must never override the product-level schedule.
+     * The window is anchored to the opening date (e.g. 10:00–04:00).
+     */
     private static function work_window_minutes($product_id, $variation_id = 0) {
-        $start_raw = '';
-        $end_raw = '';
-        if ($variation_id) {
-            $start_raw = (string) get_post_meta((int) $variation_id, '_gamenet_work_start', true);
-            $end_raw = (string) get_post_meta((int) $variation_id, '_gamenet_work_end', true);
-        }
-        if ($start_raw === '') $start_raw = (string) get_post_meta((int) $product_id, '_gamenet_work_start', true);
-        if ($end_raw === '') $end_raw = (string) get_post_meta((int) $product_id, '_gamenet_work_end', true);
+        $start_raw = (string) get_post_meta((int) $product_id, '_gamenet_work_start', true);
+        $end_raw = (string) get_post_meta((int) $product_id, '_gamenet_work_end', true);
         $start = self::time_to_minutes($start_raw);
         $end = self::time_to_minutes($end_raw);
         if ($start === false) $start = 600; // 10:00 default
