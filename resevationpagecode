@@ -1,10 +1,9 @@
-//شرت کد صفحه تک محصول
 
 
 /**
  * ============================================================
- * LOBIX - SINGLE PRODUCT RESERVATION v3.0.1
- * API 2.4.2 compatible — page-only implementation, API unchanged
+ * LOBIX - SINGLE PRODUCT RESERVATION v3.1.3
+ * API 2.4.4 compatible — quarter-hour reservations and persisted business-day start minute
  * ============================================================
  *
  * هماهنگ با:
@@ -31,7 +30,7 @@
  * رزرو آنلاین:
  *   _lx_date_iso
  *   _lx_start_time
- *   _lx_hours
+ *   _lx_duration_minutes (legacy _lx_hours retained)
  *
  * ============================================================
  */
@@ -153,131 +152,52 @@ if ( ! function_exists( 'lobix_product_get_capacity' ) ) {
  * 3. SETTINGS
  * ============================================================ */
 
+if ( ! function_exists( 'lobix_reservation_clock_to_minutes' ) ) {
+    function lobix_reservation_clock_to_minutes( $value, $fallback = false ) {
+        $value = trim( (string) $value );
+        if ( preg_match( '/^(?:([01]?\d|2[0-3])):([0-5]\d)$/', $value, $m ) ) {
+            return ( (int) $m[1] * 60 ) + (int) $m[2];
+        }
+        if ( preg_match( '/^(?:[01]?\d|2[0-3])$/', $value ) ) return (int) $value * 60;
+        return $fallback;
+    }
+}
+
+if ( ! function_exists( 'lobix_reservation_minutes_to_clock' ) ) {
+    function lobix_reservation_minutes_to_clock( $minutes ) {
+        $minutes = ( (int) $minutes % 1440 + 1440 ) % 1440;
+        return sprintf( '%02d:%02d', (int) floor( $minutes / 60 ), $minutes % 60 );
+    }
+}
+
 if ( ! function_exists( 'lobix_product_get_settings' ) ) {
-
     function lobix_product_get_settings( $product_id ) {
+        $start_raw = (string) get_post_meta( $product_id, '_gamenet_work_start', true );
+        $end_raw   = (string) get_post_meta( $product_id, '_gamenet_work_end', true );
+        $mode      = get_post_meta( $product_id, '_gamenet_booking_mode', true );
+        $stock     = get_post_meta( $product_id, '_stock_status', true );
 
-        $normalize_time = function ( $value, $default ) {
+        // API 2.4.3 contract: HH:MM metadata, with 10:00–04:00 default.
+        $start_minute = lobix_reservation_clock_to_minutes( $start_raw, 600 );
+        $end_minute   = lobix_reservation_clock_to_minutes( $end_raw, 240 );
+        if ( $end_minute <= $start_minute ) $end_minute += 1440;
 
-            $value = trim( (string) $value );
-
-            if ( $value === '' ) {
-                return $default;
-            }
-
-            // پشتیبانی از تنظیمات قدیمی که فقط ساعت ذخیره کرده‌اند.
-            if ( preg_match( '/^\d{1,2}$/', $value ) ) {
-                $hour = (int) $value;
-
-                if ( $hour >= 0 && $hour <= 24 ) {
-                    return sprintf( '%02d:00', $hour );
-                }
-
-                return $default;
-            }
-
-            if ( ! preg_match( '/^([01]\d|2[0-3]):([0-5]\d)$/', $value, $m ) ) {
-                return $default;
-            }
-
-            return sprintf( '%02d:%02d', (int) $m[1], (int) $m[2] );
-        };
-
-        $start = get_post_meta( $product_id, '_gamenet_work_start', true );
-        $end   = get_post_meta( $product_id, '_gamenet_work_end', true );
-
-        $mode = get_post_meta( $product_id, '_gamenet_booking_mode', true );
-        $stock = get_post_meta( $product_id, '_stock_status', true );
-
-        $start = $normalize_time( $start, '10:00' );
-        $end   = $normalize_time( $end, '04:00' );
-
-        $start_minutes = ( (int) substr( $start, 0, 2 ) * 60 ) + (int) substr( $start, 3, 2 );
-        $end_minutes   = ( (int) substr( $end, 0, 2 ) * 60 ) + (int) substr( $end, 3, 2 );
-
-        // اگر پایان کوچک‌تر یا مساوی شروع باشد، پایان مربوط به روز بعد است.
-        if ( $end_minutes <= $start_minutes ) {
-            $end_minutes += 1440;
-        }
-
+        // Legacy integer-hour fields remain for older template and WPF-facing code.
+        $legacy_start = (int) floor( $start_minute / 60 );
+        $legacy_end   = (int) ceil( $end_minute / 60 );
         return array(
-            'work_start'         => $start,
-            'work_end'           => $end,
-            'work_start_minutes' => $start_minutes,
-            'work_end_minutes'   => $end_minutes,
-            'booking_mode'       => $mode ?: 'auto',
-            'stock_status'       => $stock ?: 'instock',
+            'work_start' => $legacy_start,
+            'work_end' => $legacy_end,
+            'work_start_time' => lobix_reservation_minutes_to_clock( $start_minute ),
+            'work_end_time' => lobix_reservation_minutes_to_clock( $end_minute ),
+            'work_end_next_day' => $end_minute > 1440,
+            'work_start_minute' => $start_minute,
+            'work_end_minute' => $end_minute,
+            'booking_mode' => $mode ?: 'auto',
+            'stock_status' => $stock ?: 'instock',
         );
     }
 }
-
-    
-
-
-/* ============================================================
- * LOBIX - MINUTE-BASED TIME HELPERS
- * ============================================================ */
-
-if ( ! function_exists( 'lobix_reservation_time_to_minutes' ) ) {
-    function lobix_reservation_time_to_minutes( $time ) {
-
-        $time = trim( (string) $time );
-
-        if ( ! preg_match( '/^([01]\d|2[0-3]):([0-5]\d)$/', $time, $m ) ) {
-            return false;
-        }
-
-        $minute = (int) $m[2];
-
-        if ( ! in_array( $minute, array( 0, 15, 30, 45 ), true ) ) {
-            return false;
-        }
-
-        return ( (int) $m[1] * 60 ) + $minute;
-    }
-}
-
-if ( ! function_exists( 'lobix_reservation_minutes_to_time' ) ) {
-    function lobix_reservation_minutes_to_time( $minutes ) {
-
-        $minutes = (int) $minutes;
-
-        $minutes = ( ( $minutes % 1440 ) + 1440 ) % 1440;
-
-        return sprintf(
-            '%02d:%02d',
-            (int) floor( $minutes / 60 ),
-            $minutes % 60
-        );
-    }
-}
-
-if ( ! function_exists( 'lobix_reservation_format_duration' ) ) {
-    function lobix_reservation_format_duration( $minutes ) {
-
-        $minutes = max( 0, (int) $minutes );
-
-        $hours = (int) floor( $minutes / 60 );
-        $remaining = $minutes % 60;
-
-        if ( $remaining === 0 ) {
-            return $hours . ' ساعت';
-        }
-
-        if ( $hours === 0 ) {
-            return $remaining . ' دقیقه';
-        }
-
-        return $hours . ' ساعت و ' . $remaining . ' دقیقه';
-    }
-}
-
-if ( ! function_exists( 'lobix_reservation_time_is_quarter' ) ) {
-    function lobix_reservation_time_is_quarter( $minutes ) {
-        return ( (int) $minutes % 15 ) === 0;
-    }
-}
-
 
 /* ============================================================
  * 4. PRODUCT PRIMARY ID
@@ -712,11 +632,17 @@ if ( ! function_exists( 'lobix_product_parse_order_item_booking' ) ) {
             '_lx_hours',
             true
         );
+        $duration_minutes_meta = $item->get_meta( '_lx_duration_minutes', true );
+        $stored_start_minute = $item->get_meta( '_lx_start_minute', true );
+        $result['start_minute_persisted'] = is_numeric( $stored_start_minute ) && (int) $stored_start_minute >= 0 && (int) $stored_start_minute < 2880;
+        $result['start_minute'] = $result['start_minute_persisted'] ? (int) $stored_start_minute : null;
+        $result['duration_minutes'] = ( is_numeric( $duration_minutes_meta ) && (int) $duration_minutes_meta > 0 )
+            ? (int) $duration_minutes_meta : 0;
 
         if (
             $start !== '' &&
             preg_match(
-                '/^\s*(\d{1,2})(?::\d{2})?/',
+                '/^\s*(\d{1,2})(?::(\d{2}))?/',
                 (string) $start,
                 $matches
             )
@@ -731,23 +657,21 @@ if ( ! function_exists( 'lobix_product_parse_order_item_booking' ) ) {
                 $hour <= 23
             ) {
 
-                $result['start'] = $hour;
+                $minute = isset( $matches[2] ) ? absint( $matches[2] ) : 0;
+                if ( $minute <= 59 && ( $minute % 15 ) === 0 ) {
+                    $result['start'] = $hour;
+                    if ( $result['start_minute'] === null ) $result['start_minute'] = ( $hour * 60 ) + $minute;
+                }
             }
         }
 
-        if (
-            $hours !== '' &&
-            is_numeric( $hours )
-        ) {
-
-            $result['hours'] =
-                max(
-                    0,
-                    min(
-                        24,
-                        absint( $hours )
-                    )
-                );
+        if ( $result['duration_minutes'] <= 0 && $hours !== '' && is_numeric( $hours ) ) {
+            $result['duration_minutes'] = max( 0, min( 1440, (int) round( (float) $hours * 60 ) ) );
+        }
+        if ( $result['duration_minutes'] > 0 ) {
+            $result['hours'] = $result['duration_minutes'] / 60;
+        } elseif ( $hours !== '' && is_numeric( $hours ) ) {
+            $result['hours'] = max( 0, min( 24, (float) $hours ) );
         }
 
         /*
@@ -769,7 +693,9 @@ if ( ! function_exists( 'lobix_product_parse_order_item_booking' ) ) {
                     [
                         '_lx_date_iso',
                         '_lx_start_time',
-                        '_lx_hours'
+                        '_lx_hours',
+                        '_lx_duration_minutes',
+                        '_lx_start_minute'
                     ],
                     true
                 )
@@ -836,7 +762,7 @@ if ( ! function_exists( 'lobix_product_parse_order_item_booking' ) ) {
              */
 
             if (
-                $result['hours'] <= 0 &&
+                $result['duration_minutes'] <= 0 && $result['hours'] <= 0 &&
                 preg_match(
                     '/مدت|duration|hours|hour/i',
                     $clean_key
@@ -861,13 +787,15 @@ if ( ! function_exists( 'lobix_product_parse_order_item_booking' ) ) {
                         $duration <= 24
                     ) {
 
-                        $result['hours'] =
-                            $duration;
+                        $result['hours'] = $duration;
+                        $result['duration_minutes'] = $duration * 60;
                     }
                 }
             }
         }
 
+        if ( $result['start'] !== null && $result['start_minute'] === null ) $result['start_minute'] = (int) $result['start'] * 60;
+        if ( $result['duration_minutes'] <= 0 && $result['hours'] > 0 ) $result['duration_minutes'] = (int) round( (float) $result['hours'] * 60 );
         return $result;
     }
 }
@@ -1172,7 +1100,9 @@ if ( ! function_exists( 'lobix_product_get_booked_slots' ) ) {
             $game_id = 0,
             $system_id = '',
             $booking_start = null,
-            $booking_hours = 1
+            $booking_hours = 1,
+            $booking_start_minute = null,
+            $booking_duration_minutes = null
         ) use ( &$booked ) {
 
             $date_iso = (string) $date_iso;
@@ -1224,7 +1154,19 @@ if ( ! function_exists( 'lobix_product_get_booked_slots' ) ) {
             $range_start = $booking_start === null ? $hour : absint( $booking_start );
             $range_hours = max( 1, absint( $booking_hours ) );
             if ( $hour === $range_start ) {
-                $range = array( 'start' => $range_start, 'hours' => $range_hours );
+                $exact_start_minute = $booking_start_minute === null ? ( $range_start * 60 ) : (int) $booking_start_minute;
+                $exact_duration_minutes = $booking_duration_minutes === null ? ( $range_hours * 60 ) : max( 15, (int) $booking_duration_minutes );
+                if ( ! isset( $booked[ $date_iso ]['_intervals'][ $variation_id ] ) ) $booked[ $date_iso ]['_intervals'][ $variation_id ] = array();
+                $interval_record = array(
+                    'start_minute' => $exact_start_minute,
+                    'end_minute' => $exact_start_minute + $exact_duration_minutes,
+                    'duration_minutes' => $exact_duration_minutes,
+                    'quantity' => $quantity,
+                    'system_id' => $system_id,
+                    'system_number' => is_scalar( $system_number ) ? trim( (string) $system_number ) : '',
+                );
+                $booked[ $date_iso ]['_intervals'][ $variation_id ][] = $interval_record;
+                $range = array( 'start' => $range_start, 'hours' => $range_hours, 'start_minute' => $exact_start_minute, 'duration_minutes' => $exact_duration_minutes );
                 if ( $system_id !== '' ) {
                     if ( ! isset( $booked[ $date_iso ]['_physical_ranges'][ $variation_id ]['id'][ $system_id ] ) ) {
                         $booked[ $date_iso ]['_physical_ranges'][ $variation_id ]['id'][ $system_id ] = array();
@@ -1404,9 +1346,13 @@ if ( ! function_exists( 'lobix_product_get_booked_slots' ) ) {
                     );
                 }
 
+                $booking_exact_start = (int) ( $booking['start_minute'] ?? ( (int) $booking['start'] * 60 ) );
+                $booking_window_settings = lobix_product_get_settings( $product_id );
+                if ( empty( $booking['start_minute_persisted'] ) && (int) $booking_window_settings['work_end_minute'] > 1440 && $booking_exact_start < (int) $booking_window_settings['work_start_minute'] ) $booking_exact_start += 1440;
+                $booking_exact_duration = max( 15, (int) ( $booking['duration_minutes'] ?? round( (float) $booking['hours'] * 60 ) ) );
                 for (
                     $i = 0;
-                    $i < absint( $booking['hours'] );
+                    $i < (int) ceil( $booking_exact_duration / 60 );
                     $i++
                 ) {
 
@@ -1425,7 +1371,9 @@ if ( ! function_exists( 'lobix_product_get_booked_slots' ) ) {
                         $game_id,
                         $system_id,
                         $booking['start'],
-                        $booking['hours']
+                        $booking['hours'],
+                        $booking_exact_start,
+                        $booking_exact_duration
                     );
                 }
             }
@@ -1572,16 +1520,15 @@ if ( ! function_exists( 'lobix_product_get_booked_slots' ) ) {
                         }
                     }
 
+                    $manual_has_persisted_start = isset( $booking['start_minute'] ) && is_numeric( $booking['start_minute'] );
+                    $manual_start_minute = $manual_has_persisted_start ? (int) $booking['start_minute'] : ( isset( $booking['start_time'] ) ? lobix_reservation_clock_to_minutes( $booking['start_time'], $hour * 60 ) : $hour * 60 );
+                    $manual_settings = lobix_product_get_settings( $product_id );
+                    if ( ! $manual_has_persisted_start && (int) $manual_settings['work_end_minute'] > 1440 && $manual_start_minute < (int) $manual_settings['work_start_minute'] ) $manual_start_minute += 1440;
+                    $manual_duration_minutes = isset( $booking['duration_minutes'] ) ? (int) $booking['duration_minutes'] : ( isset( $booking['hours'] ) ? (int) round( (float) $booking['hours'] * 60 ) : 60 );
                     $add_booking(
-                        $date_iso,
-                        $hour,
-                        $variation_id,
-                        $quantity,
-                        $system_number,
-                        $game_id,
-                        $system_id,
-                        $hour,
-                        1
+                        $date_iso, $hour, $variation_id, $quantity, $system_number, $game_id, $system_id,
+                        $hour, max( 1, (int) ceil( max( 15, $manual_duration_minutes ) / 60 ) ),
+                        $manual_start_minute, max( 15, $manual_duration_minutes )
                     );
                 }
             }
@@ -1590,6 +1537,28 @@ if ( ! function_exists( 'lobix_product_get_booked_slots' ) ) {
         return $booked;
     }
 }
+
+/* ============================================================
+ * 10.9 CACHE-SAFE RESERVATION NONCE REFRESH
+ * Public product page HTML may be served from LiteSpeed/page cache.
+ * Fetch a fresh submit nonce through uncached admin-ajax immediately
+ * before form submission; reservation validation remains server-side.
+ * ============================================================ */
+if ( ! function_exists( 'lobix_product_ajax_refresh_reservation_nonce' ) ) {
+    function lobix_product_ajax_refresh_reservation_nonce() {
+        $product_id = isset( $_POST['product_id'] ) ? absint( $_POST['product_id'] ) : 0;
+        $product = $product_id ? wc_get_product( $product_id ) : false;
+        if ( ! $product || ! $product->is_type( 'variable' ) || get_post_status( $product_id ) !== 'publish' ) {
+            wp_send_json_error( array( 'message' => 'محصول رزرو معتبر نیست.' ), 404 );
+        }
+        nocache_headers();
+        header( 'Cache-Control: no-store, no-cache, must-revalidate, max-age=0' );
+        header( 'Pragma: no-cache' );
+        wp_send_json_success( array( 'nonce' => wp_create_nonce( 'lx_reservation_submit_action' ) ) );
+    }
+}
+add_action( 'wp_ajax_lobix_product_refresh_reservation_nonce', 'lobix_product_ajax_refresh_reservation_nonce' );
+add_action( 'wp_ajax_nopriv_lobix_product_refresh_reservation_nonce', 'lobix_product_ajax_refresh_reservation_nonce' );
 
 /* ============================================================
  * 11. AJAX AVAILABILITY
@@ -1608,34 +1577,14 @@ if ( ! function_exists( 'lobix_product_ajax_availability' ) ) {
                 )
                 : 0;
 
-        $nonce =
-            isset(
-                $_POST['nonce']
-            )
-                ? sanitize_text_field(
-                    wp_unslash(
-                        $_POST['nonce']
-                    )
-                )
-                : '';
-
-        if (
-            ! $product_id ||
-            ! wp_verify_nonce(
-                $nonce,
-                'lobix_product_availability_' .
-                $product_id
-            )
-        ) {
-
-            wp_send_json_error(
-                [
-                    'message' =>
-                        'درخواست نامعتبر است.'
-                ],
-                403
-            );
+        // This endpoint is read-only and publicly available on the product page.
+        // Do not bind it to a nonce embedded in cacheable HTML: stale LiteSpeed
+        // pages must still be able to retrieve fresh availability.
+        if ( ! $product_id ) {
+            wp_send_json_error( array( 'message' => 'شناسه گیمنت معتبر نیست.' ), 400 );
         }
+        nocache_headers();
+        header( 'Cache-Control: no-store, no-cache, must-revalidate, max-age=0' );
 
         $product =
             wc_get_product(
@@ -1718,7 +1667,7 @@ add_action(
 /* ============================================================
  * 11.1 PHYSICAL REGISTRY + PUBLIC BOOKING MAP DATA
  *
- * Read-only compatibility bridge to API 2.4.2 storage.
+ * Read-only compatibility bridge to API 2.4.4 storage.
  * Does not add or modify any REST API route and never creates IDs.
  * ============================================================ */
 
@@ -1738,7 +1687,20 @@ if ( ! function_exists( 'lobix_reservation_system_number_key' ) ) {
 
 if ( ! function_exists( 'lobix_reservation_get_physical_registry' ) ) {
     function lobix_reservation_get_physical_registry( $product_id ) {
-        $raw = get_post_meta( absint( $product_id ), '_lobix_physical_systems_v1', true );
+        $product_id = absint( $product_id );
+        $candidate_ids = array_values( array_unique( array_filter( array( $product_id, wp_get_post_parent_id( $product_id ) ) ) ) );
+        $raw = array();
+        foreach ( $candidate_ids as $candidate_id ) {
+            $candidate_registry = get_post_meta( $candidate_id, '_lobix_physical_systems_v1', true );
+            if ( is_string( $candidate_registry ) ) {
+                $decoded_registry = json_decode( $candidate_registry, true );
+                if ( is_array( $decoded_registry ) ) $candidate_registry = $decoded_registry;
+            }
+            if ( is_array( $candidate_registry ) && ! empty( $candidate_registry ) ) {
+                $raw = $candidate_registry;
+                break;
+            }
+        }
         if ( ! is_array( $raw ) ) return array();
         $out = array();
         foreach ( $raw as $row ) {
@@ -1763,68 +1725,145 @@ if ( ! function_exists( 'lobix_reservation_get_physical_registry' ) ) {
 
 if ( ! function_exists( 'lobix_reservation_get_floor_layout' ) ) {
     function lobix_reservation_get_floor_layout( $product_id ) {
-        $layout = get_post_meta( absint( $product_id ), '_lobix_floor_layout_v1', true );
-        if ( ! is_array( $layout ) ) $layout = array();
-        return array(
-            'version' => isset( $layout['version'] ) ? absint( $layout['version'] ) : 1,
-            'width' => isset( $layout['width'] ) ? max( 200, absint( $layout['width'] ) ) : 1000,
-            'height' => isset( $layout['height'] ) ? max( 200, absint( $layout['height'] ) ) : 700,
-            'objects' => isset( $layout['objects'] ) && is_array( $layout['objects'] ) ? array_values( $layout['objects'] ) : array(),
-        );
+        $product_id = absint( $product_id );
+        $empty_layout = array( 'version' => 1, 'width' => 1000, 'height' => 700, 'objects' => array() );
+        if ( ! $product_id ) return $empty_layout;
+
+        // Read the physical registry through the same compatibility reader used
+        // by the map response (it may live on the parent product).
+        $registry = function_exists( 'lobix_reservation_get_physical_registry' )
+            ? lobix_reservation_get_physical_registry( $product_id ) : array();
+        $known_ids = array();
+        $known_labels = array();
+        foreach ( (array) $registry as $device ) {
+            if ( ! is_array( $device ) ) continue;
+            if ( ! empty( $device['system_id'] ) ) $known_ids[(string) $device['system_id']] = true;
+            if ( ! empty( $device['label'] ) ) {
+                $label = trim( (string) $device['label'] );
+                $known_labels[ function_exists( 'mb_strtolower' ) ? mb_strtolower( $label, 'UTF-8' ) : strtolower( $label ) ] = true;
+            }
+        }
+
+        $normalize_layout = static function( $raw ) use ( $empty_layout ) {
+            if ( is_string( $raw ) ) {
+                $decoded = json_decode( $raw, true );
+                if ( is_array( $decoded ) ) $raw = $decoded;
+            }
+            if ( is_object( $raw ) ) $raw = (array) $raw;
+            if ( ! is_array( $raw ) ) return $empty_layout;
+            // Support wrappers used by older exports without changing stored data.
+            foreach ( array( 'layout', 'floor_layout', 'floorplan' ) as $wrapper ) {
+                if ( isset( $raw[$wrapper] ) && ( is_array( $raw[$wrapper] ) || is_object( $raw[$wrapper] ) ) ) {
+                    $raw = (array) $raw[$wrapper];
+                    break;
+                }
+            }
+            if ( ! isset( $raw['objects'] ) || ! is_array( $raw['objects'] ) ) return $empty_layout;
+            return array(
+                'version' => isset( $raw['version'] ) ? absint( $raw['version'] ) : 1,
+                'width' => isset( $raw['width'] ) ? max( 200, absint( $raw['width'] ) ) : 1000,
+                'height' => isset( $raw['height'] ) ? max( 200, absint( $raw['height'] ) ) : 700,
+                'objects' => array_values( $raw['objects'] ),
+            );
+        };
+
+        // 1) Original storage locations: current product, then its parent.
+        $candidate_ids = array_values( array_unique( array_filter( array( $product_id, wp_get_post_parent_id( $product_id ) ) ) ) );
+        foreach ( $candidate_ids as $candidate_id ) {
+            $candidate = $normalize_layout( get_post_meta( $candidate_id, '_lobix_floor_layout_v1', true ) );
+            if ( ! empty( $candidate['objects'] ) ) return $candidate;
+        }
+
+        // 2) Recovery: some installations have the physical registry on one
+        // product and the saved floor plan on another product of the same center.
+        // Match immutable physical-system UUIDs, not product names or bare IDs.
+        if ( ! empty( $known_ids ) ) {
+            $layout_product_ids = get_posts( array(
+                'post_type' => 'product',
+                'post_status' => array( 'publish', 'private', 'draft', 'pending' ),
+                'fields' => 'ids',
+                'posts_per_page' => 2000,
+                'no_found_rows' => true,
+                'orderby' => 'ID',
+                'order' => 'DESC',
+                'meta_key' => '_lobix_floor_layout_v1',
+                'meta_compare' => 'EXISTS',
+                'suppress_filters' => true,
+            ) );
+            $best_layout = null;
+            $best_score = 0;
+            foreach ( (array) $layout_product_ids as $candidate_id ) {
+                $candidate_id = absint( $candidate_id );
+                if ( ! $candidate_id || in_array( $candidate_id, $candidate_ids, true ) ) continue;
+                $candidate = $normalize_layout( get_post_meta( $candidate_id, '_lobix_floor_layout_v1', true ) );
+                if ( empty( $candidate['objects'] ) ) continue;
+                $score = 0;
+                foreach ( $candidate['objects'] as $object ) {
+                    if ( ! is_array( $object ) || ( isset( $object['type'] ) && $object['type'] !== 'system' ) ) continue;
+                    $sid = isset( $object['system_id'] ) ? trim( (string) $object['system_id'] ) : '';
+                    if ( $sid !== '' && isset( $known_ids[$sid] ) ) $score += 100;
+                }
+                if ( $score > $best_score ) {
+                    $best_score = $score;
+                    $best_layout = $candidate;
+                }
+            }
+            // One exact UUID is sufficient: these IDs are generated uniquely
+            // per physical system. Never fall back to matching another center's
+            // systems by a common number such as 1, 2, 3.
+            if ( $best_score >= 100 && is_array( $best_layout ) ) return $best_layout;
+        }
+
+        return $empty_layout;
     }
 }
 
-
 if ( ! function_exists( 'lobix_reservation_device_currently_in_use' ) ) {
-    function lobix_reservation_device_currently_in_use( $booked, $date_iso, $now_hour, $selected_start, $selected_hours, $device ) {
+    function lobix_reservation_device_currently_in_use( $booked, $date_iso, $now_hour, $selected_start_minute, $selected_duration_minutes, $device ) {
         $variation_id = absint( $device['variation_id'] ?? 0 );
         $day = isset( $booked[ $date_iso ] ) && is_array( $booked[ $date_iso ] ) ? $booked[ $date_iso ] : array();
-        $ranges = array();
-        $physical = $day['_physical_ranges'][ $variation_id ] ?? array();
         $system_id = (string) ( $device['system_id'] ?? '' );
-        if ( $system_id !== '' && ! empty( $physical['id'][ $system_id ] ) ) {
-            $ranges = array_merge( $ranges, $physical['id'][ $system_id ] );
-        }
         $target = lobix_reservation_system_number_key( $device['label'] ?? $device['number'] ?? '' );
-        foreach ( (array) ( $physical['number'] ?? array() ) as $number => $items ) {
-            if ( lobix_reservation_system_number_key( $number ) === $target ) {
-                $ranges = array_merge( $ranges, (array) $items );
-            }
-        }
-        $ranges = array_merge( $ranges, (array) ( $day['_legacy_ranges'][ $variation_id ] ?? array() ) );
-        $selected_end = (int) $selected_start + (int) $selected_hours;
-        foreach ( $ranges as $range ) {
-            if ( ! is_array( $range ) ) continue;
-            $start = absint( $range['start'] ?? 0 );
-            $end = $start + max( 1, absint( $range['hours'] ?? 1 ) );
-            $overlaps_selected = $start < $selected_end && (int) $selected_start < $end;
-            $active_now = $start <= (float) $now_hour && $end > (float) $now_hour;
-            if ( $overlaps_selected && $active_now ) return true;
+        $now_minute = (int) round( (float) $now_hour * 60 );
+        $selected_end = (int) $selected_start_minute + (int) $selected_duration_minutes;
+        foreach ( (array) ( $day['_intervals'][ $variation_id ] ?? array() ) as $interval ) {
+            $start = (int) ( $interval['start_minute'] ?? 0 );
+            $end = (int) ( $interval['end_minute'] ?? ( $start + 60 ) );
+            $same_id = $system_id !== '' && ! empty( $interval['system_id'] ) && hash_equals( $system_id, (string) $interval['system_id'] );
+            $same_number = $target !== '' && ! empty( $interval['system_number'] ) && lobix_reservation_system_number_key( $interval['system_number'] ) === $target;
+            $legacy = empty( $interval['system_id'] ) && empty( $interval['system_number'] );
+            if ( ( $same_id || $same_number || $legacy ) && $start < $selected_end && (int) $selected_start_minute < $end && $start <= $now_minute && $end > $now_minute ) return true;
         }
         return false;
     }
 }
 
 if ( ! function_exists( 'lobix_reservation_device_is_booked' ) ) {
-    function lobix_reservation_device_is_booked( $booked, $date_iso, $hour, $device ) {
-        $slot = isset( $booked[ $date_iso ][ $hour ] ) && is_array( $booked[ $date_iso ][ $hour ] )
-            ? $booked[ $date_iso ][ $hour ] : array();
+    function lobix_reservation_device_is_booked( $booked, $date_iso, $minute_cursor, $device ) {
         $variation_id = absint( $device['variation_id'] ?? 0 );
+        $day = isset( $booked[ $date_iso ] ) && is_array( $booked[ $date_iso ] ) ? $booked[ $date_iso ] : array();
         $system_id = (string) ( $device['system_id'] ?? '' );
-        if ( $system_id !== '' && ! empty( $slot['_physical_ids'][ $variation_id ][ $system_id ] ) ) return true;
-        foreach ( (array) ( $booked[ $date_iso ]['_legacy_ranges'][ $variation_id ] ?? array() ) as $legacy_range ) {
-            $legacy_start = absint( $legacy_range['start'] ?? 0 );
-            $legacy_end = $legacy_start + max( 1, absint( $legacy_range['hours'] ?? 1 ) );
-            if ( (int) $hour >= $legacy_start && (int) $hour < $legacy_end ) return true;
+        $target = lobix_reservation_system_number_key( $device['label'] ?? $device['number'] ?? '' );
+        foreach ( (array) ( $day['_intervals'][ $variation_id ] ?? array() ) as $interval ) {
+            $start = isset( $interval['start_minute'] ) ? (int) $interval['start_minute'] : 0;
+            $end = isset( $interval['end_minute'] ) ? (int) $interval['end_minute'] : $start + 60;
+            if ( (int) $minute_cursor < $start || (int) $minute_cursor >= $end ) continue;
+            $same_id = $system_id !== '' && ! empty( $interval['system_id'] ) && hash_equals( $system_id, (string) $interval['system_id'] );
+            $same_number = $target !== '' && ! empty( $interval['system_number'] ) && lobix_reservation_system_number_key( $interval['system_number'] ) === $target;
+            $legacy_unassigned = empty( $interval['system_id'] ) && empty( $interval['system_number'] );
+            if ( $same_id || $same_number || $legacy_unassigned ) return true;
         }
-        $numbers = isset( $slot['_physical'][ $variation_id ] ) && is_array( $slot['_physical'][ $variation_id ] )
-            ? $slot['_physical'][ $variation_id ] : array();
-        $target_keys = array( (string) ( $device['label'] ?? '' ), (string) ( $device['number'] ?? '' ) );
+        $hour = (int) floor( ( (int) $minute_cursor % 1440 ) / 60 );
+        $slot = isset( $day[ $hour ] ) && is_array( $day[ $hour ] ) ? $day[ $hour ] : array();
+        if ( $system_id !== '' && ! empty( $slot['_physical_ids'][ $variation_id ][ $system_id ] ) ) return true;
+        foreach ( (array) ( $day['_legacy_ranges'][ $variation_id ] ?? array() ) as $range ) {
+            $start = isset( $range['start_minute'] ) ? (int) $range['start_minute'] : ( absint( $range['start'] ?? 0 ) * 60 );
+            $duration = isset( $range['duration_minutes'] ) ? (int) $range['duration_minutes'] : ( max( 1, absint( $range['hours'] ?? 1 ) ) * 60 );
+            if ( (int) $minute_cursor >= $start && (int) $minute_cursor < $start + $duration ) return true;
+        }
+        $numbers = isset( $slot['_physical'][ $variation_id ] ) && is_array( $slot['_physical'][ $variation_id ] ) ? $slot['_physical'][ $variation_id ] : array();
         foreach ( $numbers as $booked_number => $yes ) {
-            if ( ! $yes ) continue;
-            foreach ( $target_keys as $target ) {
-                if ( $target !== '' && lobix_reservation_system_number_key( $booked_number ) === lobix_reservation_system_number_key( $target ) ) return true;
-            }
+            if ( $yes && $target !== '' && lobix_reservation_system_number_key( $booked_number ) === $target ) return true;
         }
         return false;
     }
@@ -1884,42 +1923,46 @@ if ( ! function_exists( 'lobix_reservation_get_active_holds' ) ) {
 if ( ! function_exists( 'lobix_reservation_apply_active_holds' ) ) {
     function lobix_reservation_apply_active_holds( $product_id, &$booked, $date = '', $exclude_session = '' ) {
         $holds = lobix_reservation_get_active_holds( $product_id, $date );
+        $seen = array();
         foreach ( $holds as $hold ) {
             if ( $exclude_session !== '' && hash_equals( (string) ( $hold['session_id'] ?? '' ), (string) $exclude_session ) ) continue;
             $day = (string) ( $hold['date'] ?? '' );
             $hour = absint( $hold['hour'] ?? 0 );
             $variation_id = absint( $hold['variation_id'] ?? 0 );
             if ( $day === '' || $variation_id < 1 || $hour > 23 ) continue;
+            $hold_device_identity = ! empty( $hold['system_id'] ) ? (string) $hold['system_id'] : (string) ( $hold['system_number'] ?? '' );
+            $identity = $day . '|' . $variation_id . '|' . (string) ( $hold['session_id'] ?? '' ) . '|' . (string) ( $hold['start_minute'] ?? $hold['minute'] ?? '' ) . '|' . $hold_device_identity;
+            if ( isset( $seen[ $identity ] ) ) continue;
+            $seen[ $identity ] = true;
+            $start_minute = isset( $hold['start_minute'] ) ? (int) $hold['start_minute'] : ( isset( $hold['minute'] ) ? (int) $hold['minute'] : $hour * 60 );
+            $duration = isset( $hold['duration_minutes'] ) ? max( 15, (int) $hold['duration_minutes'] ) : 60;
+            if ( ! isset( $booked[ $day ]['_intervals'][ $variation_id ] ) ) $booked[ $day ]['_intervals'][ $variation_id ] = array();
+            $booked[ $day ]['_intervals'][ $variation_id ][] = array(
+                'start_minute' => $start_minute, 'end_minute' => $start_minute + $duration,
+                'duration_minutes' => $duration, 'quantity' => 1,
+                'system_id' => (string) ( $hold['system_id'] ?? '' ),
+                'system_number' => (string) ( $hold['system_number'] ?? '' ),
+            );
             if ( ! isset( $booked[ $day ][ $hour ] ) ) $booked[ $day ][ $hour ] = array();
             if ( ! isset( $booked[ $day ][ $hour ][ $variation_id ] ) ) $booked[ $day ][ $hour ][ $variation_id ] = 0;
             $booked[ $day ][ $hour ][ $variation_id ]++;
-            $system_id = (string) ( $hold['system_id'] ?? '' );
-            $system_number = (string) ( $hold['system_number'] ?? '' );
-            if ( $system_id !== '' ) {
-                if ( ! isset( $booked[ $day ][ $hour ]['_physical_ids'][ $variation_id ] ) ) $booked[ $day ][ $hour ]['_physical_ids'][ $variation_id ] = array();
-                $booked[ $day ][ $hour ]['_physical_ids'][ $variation_id ][ $system_id ] = true;
-            }
-            if ( $system_number !== '' ) {
-                if ( ! isset( $booked[ $day ][ $hour ]['_physical'][ $variation_id ] ) ) $booked[ $day ][ $hour ]['_physical'][ $variation_id ] = array();
-                $booked[ $day ][ $hour ]['_physical'][ $variation_id ][ $system_number ] = true;
-            }
         }
         return $booked;
     }
 }
 
 if ( ! function_exists( 'lobix_reservation_claim_holds' ) ) {
-    function lobix_reservation_claim_holds( $product_id, $date, $start_hour, $hours, $systems, $session_id ) {
+    function lobix_reservation_claim_holds( $product_id, $date, $start_minute, $duration_minutes, $systems, $session_id ) {
         $claimed = array();
         $by_system = array();
         $expires = time() + ( 30 * MINUTE_IN_SECONDS );
         foreach ( $systems as $index => $system ) {
             $by_system[ $index ] = array();
-            for ( $hour = (int) $start_hour; $hour < ( (int) $start_hour + (int) $hours ); $hour++ ) {
+            for ( $minute_cursor = (int) $start_minute; $minute_cursor < ( (int) $start_minute + (int) $duration_minutes ); $minute_cursor += 15 ) {
                 $system_id = (string) ( $system['system_id'] ?? '' );
                 $system_number = (string) ( $system['system_number'] ?? '' );
                 $variation_id = absint( $system['variation_id'] ?? 0 );
-                $key = lobix_reservation_hold_option_key( $product_id, $date, $hour, $variation_id, $system_id, $system_number );
+                $key = lobix_reservation_hold_option_key( $product_id, $date, $minute_cursor, $variation_id, $system_id, $system_number );
                 $existing = get_option( $key, false );
                 if ( is_array( $existing ) && (int) ( $existing['expires_at'] ?? 0 ) <= time() ) {
                     delete_option( $key );
@@ -1931,7 +1974,7 @@ if ( ! function_exists( 'lobix_reservation_claim_holds' ) ) {
                 }
                 $record = array(
                     'product_id' => absint( $product_id ), 'date' => (string) $date,
-                    'hour' => (int) $hour, 'variation_id' => $variation_id,
+                    'hour' => (int) floor( ( $minute_cursor % 1440 ) / 60 ), 'minute' => (int) ( $minute_cursor % 1440 ), 'start_minute' => (int) $start_minute, 'duration_minutes' => (int) $duration_minutes, 'variation_id' => $variation_id,
                     'system_id' => $system_id, 'system_number' => $system_number,
                     'session_id' => (string) $session_id, 'order_id' => 0,
                     'expires_at' => $expires,
@@ -2020,26 +2063,33 @@ add_action( 'woocommerce_cart_item_removed', function( $cart_item_key, $cart ) {
 if ( ! function_exists( 'lobix_product_ajax_booking_map' ) ) {
     function lobix_product_ajax_booking_map() {
         $product_id = isset( $_POST['product_id'] ) ? absint( $_POST['product_id'] ) : 0;
-        $nonce = isset( $_POST['nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['nonce'] ) ) : '';
-        if ( ! $product_id || ! wp_verify_nonce( $nonce, 'lobix_product_availability_' . $product_id ) ) {
-            wp_send_json_error( array( 'message' => 'درخواست نقشه معتبر نیست.' ), 403 );
+        // Read-only map data: do not reject requests because a cached page
+        // contains an expired availability nonce.
+        if ( ! $product_id ) {
+            wp_send_json_error( array( 'message' => 'شناسه گیمنت معتبر نیست.' ), 400 );
         }
+        nocache_headers();
+        header( 'Cache-Control: no-store, no-cache, must-revalidate, max-age=0' );
         $product = wc_get_product( $product_id );
         if ( ! $product || ! $product->is_type( 'variable' ) ) {
             wp_send_json_error( array( 'message' => 'گیمنت یا متغیرهای آن پیدا نشد.' ), 404 );
         }
         $date = isset( $_POST['date_iso'] ) ? sanitize_text_field( wp_unslash( $_POST['date_iso'] ) ) : '';
         $time = isset( $_POST['start_time'] ) ? sanitize_text_field( wp_unslash( $_POST['start_time'] ) ) : '';
-        $hours = isset( $_POST['hours'] ) ? absint( $_POST['hours'] ) : 1;
-        if ( ! preg_match( '/^\d{4}-\d{2}-\d{2}$/', $date ) || ! preg_match( '/^(?:[01]\d|2[0-3]):00$/', $time ) || $hours < 1 || $hours > 24 ) {
+        $duration_minutes = isset( $_POST['duration_minutes'] ) ? absint( $_POST['duration_minutes'] ) : ( isset( $_POST['hours'] ) ? absint( $_POST['hours'] ) * 60 : 60 );
+        $start_minute = lobix_reservation_clock_to_minutes( $time, false );
+        if ( ! preg_match( '/^\d{4}-\d{2}-\d{2}$/', $date ) || $start_minute === false || ( $start_minute % 15 ) !== 0 || $duration_minutes < 15 || $duration_minutes > 1440 || ( $duration_minutes % 15 ) !== 0 ) {
             wp_send_json_error( array( 'message' => 'تاریخ، ساعت یا مدت رزرو معتبر نیست.' ), 422 );
         }
-        $start_hour = (int) substr( $time, 0, 2 );
+        $start_hour = (int) floor( $start_minute / 60 );
+        $hours = $duration_minutes / 60;
+        $settings = lobix_product_get_settings( $product_id );
         try {
-            $requested_start = new DateTimeImmutable(
-                $date . ' ' . sprintf( '%02d:00:00', $start_hour ),
-                wp_timezone()
-            );
+            $map_start_date = $date;
+            if ( (int) $settings['work_end_minute'] > 1440 && $start_minute < (int) $settings['work_start_minute'] ) {
+                $map_start_date = ( new DateTimeImmutable( $date, wp_timezone() ) )->modify( '+1 day' )->format( 'Y-m-d' );
+            }
+            $requested_start = new DateTimeImmutable( $map_start_date . ' ' . $time . ':00', wp_timezone() );
             $server_now = new DateTimeImmutable( 'now', wp_timezone() );
         } catch ( Exception $e ) {
             wp_send_json_error( array( 'message' => 'تاریخ یا ساعت رزرو معتبر نیست.' ), 422 );
@@ -2047,31 +2097,42 @@ if ( ! function_exists( 'lobix_product_ajax_booking_map' ) ) {
         if ( $requested_start <= $server_now ) {
             wp_send_json_error( array( 'message' => 'ساعت شروع باید بعد از زمان فعلی باشد.' ), 422 );
         }
-        $settings = lobix_product_get_settings( $product_id );
-        if ( $start_hour < (int) $settings['work_start'] || ( $start_hour + $hours ) > (int) $settings['work_end'] ) {
+        $work_start_minute = (int) $settings['work_start_minute'];
+        $mapped_start_minute = $start_minute;
+        if ( (int) $settings['work_end_minute'] > 1440 && $mapped_start_minute < $work_start_minute ) $mapped_start_minute += 1440;
+        if ( $mapped_start_minute < $work_start_minute || ( $mapped_start_minute + $duration_minutes ) > (int) $settings['work_end_minute'] ) {
             wp_send_json_error( array( 'message' => 'بازه انتخاب‌شده خارج از ساعات کاری است.' ), 422 );
         }
         $layout = lobix_reservation_get_floor_layout( $product_id );
         $devices = lobix_reservation_get_physical_registry( $product_id );
         $booked = lobix_product_get_booked_slots( $product_id, $date, 1 );
         $actual_booked = $booked;
-        lobix_reservation_apply_active_holds( $product_id, $booked, $date );
+        // Holds belonging to this visitor's own WooCommerce session are not shown
+        // as another customer's reservation when they return from checkout.
+        $map_session_key = lobix_reservation_get_session_key();
+        lobix_reservation_apply_active_holds( $product_id, $booked, $date, $map_session_key );
         $now = new DateTimeImmutable( 'now', wp_timezone() );
         $now_date = $now->format( 'Y-m-d' );
-        $now_hour = (int) $now->format( 'H' ) + ( (int) $now->format( 'i' ) / 60 );
+        $now_minute = ( (int) $now->format( 'H' ) * 60 ) + (int) $now->format( 'i' );
+        $business_date = new DateTimeImmutable( $date . ' 00:00:00', wp_timezone() );
+        $actual_now_date = new DateTimeImmutable( $now_date . ' 00:00:00', wp_timezone() );
+        $business_day_offset = (int) $business_date->diff( $actual_now_date )->format( '%r%a' );
+        $now_business_minute = $now_minute + ( $business_day_offset * 1440 );
+        $now_business_hour = $now_business_minute / 60;
         $out = array();
         foreach ( $devices as $device ) {
             $status = empty( $device['active'] ) ? 'off' : 'free';
             $conflict_hour = null;
             if ( $status !== 'off' ) {
-                for ( $hour = $start_hour; $hour < $start_hour + $hours; $hour++ ) {
-                    if ( lobix_reservation_device_is_booked( $booked, $date, $hour, $device ) ) {
+                for ( $minute_cursor = $mapped_start_minute; $minute_cursor < $mapped_start_minute + $duration_minutes; $minute_cursor += 15 ) {
+                    $hour = (int) floor( ( $minute_cursor % 1440 ) / 60 );
+                    if ( lobix_reservation_device_is_booked( $booked, $date, $minute_cursor, $device ) ) {
                         $conflict_hour = $hour;
                         break;
                     }
                 }
                 if ( $conflict_hour !== null ) {
-                    $currently_in_use = ( $date === $now_date ) && lobix_reservation_device_currently_in_use( $actual_booked, $date, $now_hour, $start_hour, $hours, $device );
+                    $currently_in_use = ( $business_day_offset >= 0 && $business_day_offset <= 1 ) && lobix_reservation_device_currently_in_use( $actual_booked, $date, $now_business_hour, $mapped_start_minute, $duration_minutes, $device );
                     $status = $currently_in_use ? 'in_use' : 'reserved';
                 }
             }
@@ -2083,6 +2144,8 @@ if ( ! function_exists( 'lobix_product_ajax_booking_map' ) ) {
             'date' => $date,
             'start_time' => $time,
             'hours' => $hours,
+            'duration_minutes' => $duration_minutes,
+            'end_time' => lobix_reservation_minutes_to_clock( $start_minute + $duration_minutes ),
             'layout' => $layout,
             'devices' => $out,
             'server_time' => current_time( 'c' ),
@@ -2143,7 +2206,7 @@ if (
         /*
          * فقط نوع‌هایی نمایش داده شوند که واقعاً دستگاه فیزیکی دارند.
          * ناحیه‌ها/Room/Sectionهای نقشه از layout.objects هستند و نوع سیستم نیستند.
-         * منبع تشخیص نوع سیستم: variation_id در رجیستری واقعی API 2.4.2.
+         * منبع تشخیص نوع سیستم: variation_id در رجیستری واقعی API 2.4.4.
          */
         $lx_registered_devices = lobix_reservation_get_physical_registry( $product_id );
         $lx_real_system_variations = array();
@@ -2237,6 +2300,8 @@ if (
             data-product-id="<?php echo esc_attr( $product_id ); ?>"
             data-work-start="<?php echo esc_attr( $settings['work_start'] ); ?>"
             data-work-end="<?php echo esc_attr( $settings['work_end'] ); ?>"
+            data-work-start-minute="<?php echo esc_attr( $settings['work_start_minute'] ); ?>"
+            data-work-end-minute="<?php echo esc_attr( $settings['work_end_minute'] ); ?>"
             data-stock-status="<?php echo esc_attr( $settings['stock_status'] ); ?>"
             data-booking-mode="<?php echo esc_attr( $settings['booking_mode'] ); ?>"
             data-server-now="<?php echo esc_attr( time() ); ?>"
@@ -2275,20 +2340,37 @@ if (
             </div>
 
 
-            
-<div class="lx-workhours-info">
-    <i class="dashicons dashicons-clock"></i>
-    <span>
-        ساعات کاری:
-        <strong><?php echo esc_html( $settings['work_start'] ); ?></strong>
-        تا
-        <strong><?php echo esc_html( $settings['work_end'] ); ?></strong>
-        <?php if ( $settings['work_end_minutes'] > 1440 ) : ?>
-            <small>(روز بعد)</small>
-        <?php endif; ?>
-    </span>
-</div>
+            <div class="lx-workhours-info">
 
+                <i class="dashicons dashicons-clock"></i>
+
+                <span>
+                    ساعات کاری:
+                    از
+                    <strong>
+                        <?php
+                        echo esc_html(
+                            sprintf(
+                                '%s',
+                                $settings['work_start_time']
+                            )
+                        );
+                        ?>
+                    </strong>
+                    تا
+                    <strong>
+                        <?php
+                        echo esc_html(
+                            sprintf(
+                                '%s',
+                                $settings['work_end_time'] . ( ! empty( $settings['work_end_next_day'] ) ? ' (روز بعد)' : '' )
+                            )
+                        );
+                        ?>
+                    </strong>
+                </span>
+
+            </div>
 
 
             <?php if ( $settings['booking_mode'] === 'manual' ) : ?>
@@ -2321,47 +2403,39 @@ if (
                     ></div>
 
 
-                    
-<p class="lx-label">۲. ساعت شروع رزرو را انتخاب کنید</p>
-
-<div class="lx-time-grid">
-    <?php
-    $work_start = (int) $settings['work_start_minutes'];
-    $work_end   = (int) $settings['work_end_minutes'];
-
-    for ( $minute = $work_start; $minute < $work_end; $minute += 15 ) :
-        $time = lobix_reservation_minutes_to_time( $minute );
-    ?>
-        <button
-            type="button"
-            class="lx-time-card"
-            data-minute="<?php echo esc_attr( $minute ); ?>"
-            data-time="<?php echo esc_attr( $time ); ?>"
-        >
-            <?php echo esc_html( $time ); ?>
-        </button>
-    <?php endfor; ?>
-</div>
-
-<div class="lx-input-row lx-duration-row">
-
-    <div class="lx-input-group">
-        <label for="lx-end-time">۳. ساعت پایان رزرو را انتخاب کنید</label>
-
-        <select id="lx-end-time" disabled>
-            <option value="">ابتدا ساعت شروع را انتخاب کنید</option>
-        </select>
-
-        <small class="lx-max-hours-note"></small>
-    </div>
-
-</div>
-
-<p class="lx-label">
-    ۴. نوع سیستم را انتخاب کنید
-</p>
-
                     <p class="lx-label">
+                        ۲. ساعت شروع را انتخاب کنید
+                    </p>
+
+                    <div class="lx-time-grid" id="lx-start-time-grid">
+                        <select id="lx-start-time" name="lx_start_time" aria-label="ساعت شروع رزرو">
+                            <option value="">ابتدا تاریخ را انتخاب کنید</option>
+                            <?php for ( $minute = $settings['work_start_minute']; $minute < $settings['work_end_minute']; $minute += 15 ) :
+                                $clock = lobix_reservation_minutes_to_clock( $minute );
+                            ?>
+                                <option value="<?php echo esc_attr( $minute ); ?>" data-minute="<?php echo esc_attr( $minute ); ?>" data-time="<?php echo esc_attr( $clock ); ?>"><?php echo esc_html( $clock ); ?></option>
+                            <?php endfor; ?>
+                        </select>
+                    </div>
+
+
+                    <div class="lx-input-row lx-time-range-row">
+                        <div class="lx-input-group">
+                            <label for="lx-end-time">۳. ساعت پایان رزرو</label>
+                            <select id="lx-end-time" disabled>
+                                <option value="">ابتدا ساعت شروع را انتخاب کنید</option>
+                            </select>
+                            <small class="lx-max-hours-note">ساعت پایان را با فاصله‌های ۱۵ دقیقه‌ای انتخاب کنید.</small>
+                        </div>
+                        <div class="lx-selected-range" aria-live="polite">
+                            <span>مدت رزرو</span>
+                            <strong id="lx-duration-label">۱ ساعت</strong>
+                        </div>
+                        <input type="hidden" id="lx-hours" value="1">
+                        <input type="hidden" id="lx-duration-minutes" value="60">
+                    </div>
+
+                    <p class="lx-label" data-role="system-step-label">
                         ۴. نوع سیستم را انتخاب کنید
                     </p>
 
@@ -2719,6 +2793,7 @@ foreach ( $allowed_games as $game ) {
                             id="lx-hidden-hours"
                             value="1"
                         >
+                        <input type="hidden" name="duration_minutes" id="lx-hidden-duration-minutes" value="60">
 
                         <input
                             type="hidden"
@@ -2779,392 +2854,197 @@ foreach ( $allowed_games as $game ) {
         </div>
 
 
-<script>
-jQuery(function($) {
+        <script>
+        jQuery(function($) {
 
-    const $container = $('.lx-ultra-res');
+            const $container = $('.lx-ultra-res');
 
-    if (!$container.length) {
-        return;
-    }
-
-    const productId = parseInt($container.data('product-id'), 10);
-
-    const bookingMapAjaxAction = 'lobix_product_booking_map';
-
-    const ajaxUrl = <?php
-        echo wp_json_encode(admin_url('admin-ajax.php'));
-    ?>;
-
-    const nonce = <?php
-        echo wp_json_encode(
-            wp_create_nonce(
-                'lobix_product_availability_' . $product_id
-            )
-        );
-    ?>;
-
-
-    /* =================================================
-       1. TIME HELPERS — تبدیل زمان به دقیقه
-    ================================================= */
-
-    function timeToMinutes(value) {
-
-        const raw = String(value ?? '').trim();
-
-        // پشتیبانی از فرمت قدیمی: 10 یا 4
-        if (/^\d{1,2}$/.test(raw)) {
-
-            const hour = Number(raw);
-
-            if (hour >= 0 && hour <= 23) {
-                return hour * 60;
+            if (!$container.length) {
+                return;
             }
 
-            if (hour === 24) {
-                return 1440;
-            }
-
-            return null;
-        }
-
-        // فرمت جدید: HH:MM
-        const match = raw.match(/^([01]\d|2[0-3]):([0-5]\d)$/);
-
-        if (!match) {
-            return null;
-        }
-
-        const hour = Number(match[1]);
-        const minute = Number(match[2]);
-
-        if (![0, 15, 30, 45].includes(minute)) {
-            return null;
-        }
-
-        return (hour * 60) + minute;
-    }
-
-
-    function minutesToTime(value) {
-
-        const normalized = ((Number(value) % 1440) + 1440) % 1440;
-
-        const hour = Math.floor(normalized / 60);
-        const minute = normalized % 60;
-
-        return (
-            String(hour).padStart(2, '0') +
-            ':' +
-            String(minute).padStart(2, '0')
-        );
-    }
-
-
-    function formatDuration(minutes) {
-
-        const value = Math.max(0, Number(minutes) || 0);
-
-        const hours = Math.floor(value / 60);
-        const remaining = value % 60;
-
-        if (remaining === 0) {
-            return hours + ' ساعت';
-        }
-
-        if (hours === 0) {
-            return remaining + ' دقیقه';
-        }
-
-        return hours + ' ساعت و ' + remaining + ' دقیقه';
-    }
-
-
-    /* =================================================
-       2. BUSINESS HOURS — ساعت کاری گیم‌نت
-    ================================================= */
-
-    let workStart = timeToMinutes(
-        $container.attr('data-work-start')
-    );
-
-    let workEnd = timeToMinutes(
-        $container.attr('data-work-end')
-    );
-
-    // ساعت کاری پیش‌فرض: 10 صبح تا 4 صبح روز بعد
-    if (workStart === null) {
-        workStart = 10 * 60;
-    }
-
-    if (workEnd === null) {
-        workEnd = 4 * 60;
-    }
-
-    // تشخیص ساعت کاری عبوری از نیمه‌شب
-    if (workEnd <= workStart) {
-        workEnd += 1440;
-    }
-
-
-    let stockStatus = String(
-        $container.data('stock-status') || 'instock'
-    );
-
-    let bookingMode = String(
-        $container.data('booking-mode') || 'auto'
-    );
-
-
-    /* =================================================
-       3. SERVER CLOCK — ساعت مرجع سرور
-    ================================================= */
-
-    // زمان مرجع از سرور وردپرس؛ مستقل از ساعت دستگاه مشتری.
-    const serverTimeAtLoad =
-        parseInt($container.attr('data-server-now'), 10) ||
-        Math.floor(Date.now() / 1000);
-
-    const serverTimeOffsetMs =
-        (serverTimeAtLoad * 1000) - Date.now();
-
-    const serverTimezone = String(
-        $container.attr('data-server-timezone') || 'UTC'
-    );
-
-
-    function getServerClockParts() {
-
-        const serverNow = new Date(
-            Date.now() + serverTimeOffsetMs
-        );
-
-        const parts = new Intl.DateTimeFormat('en-GB', {
-            timeZone: serverTimezone,
-            year: 'numeric',
-            month: '2-digit',
-            day: '2-digit',
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-            hourCycle: 'h23'
-        }).formatToParts(serverNow);
-
-        const values = {};
-
-        parts.forEach(part => {
-
-            if (part.type !== 'literal') {
-                values[part.type] = part.value;
-            }
-
-        });
-
-        return {
-            date:
-                values.year + '-' +
-                values.month + '-' +
-                values.day,
-
-            hour: parseInt(values.hour, 10),
-
-            minute: parseInt(values.minute, 10),
-
-            second: parseInt(values.second, 10)
-        };
-    }
-
-
-    /* =================================================
-       4. PAST TIME CHECK — تشخیص زمان گذشته
-    ================================================= */
-
-    function isPastStartTime(dateIso, startMinute) {
-
-        if (
-            !dateIso ||
-            startMinute === null ||
-            startMinute === undefined ||
-            !Number.isFinite(Number(startMinute))
-        ) {
-            return false;
-        }
-
-        const now = getServerClockParts();
-
-        // تاریخ انتخاب‌شده، تاریخ شروع کاری گیم‌نت است.
-        // بنابراین برای رزروهای بعد از نیمه‌شب باید
-        // تاریخ واقعی شروع را از روی دقیقه محاسبه کنیم.
-
-        const businessDate = new Date(dateIso + 'T12:00:00Z');
-
-        if (Number.isNaN(businessDate.getTime())) {
-            return false;
-        }
-
-        const dayOffset = Math.floor(
-            Number(startMinute) / 1440
-        );
-
-        const actualMinute = (
-            (Number(startMinute) % 1440) + 1440
-        ) % 1440;
-
-        businessDate.setUTCDate(
-            businessDate.getUTCDate() + dayOffset
-        );
-
-        const actualDateIso =
-            businessDate.getUTCFullYear() + '-' +
-            String(businessDate.getUTCMonth() + 1).padStart(2, '0') + '-' +
-            String(businessDate.getUTCDate()).padStart(2, '0');
-
-        // تاریخ واقعی شروع با تاریخ امروز سرور مقایسه می‌شود.
-        if (actualDateIso < now.date) {
-            return true;
-        }
-
-        if (actualDateIso > now.date) {
-            return false;
-        }
-
-        const currentMinute =
-            (now.hour * 60) + now.minute;
-
-        // زمان شروع برابر با زمان فعلی یا قبل از آن قابل انتخاب نیست.
-        return actualMinute <= currentMinute;
-    }
-
-
-    /* =================================================
-       5. BOOKING DATA — اطلاعات رزروها
-    ================================================= */
-
-    let bookedSlots = <?php
-        echo wp_json_encode($booked_slots);
-    ?> || {};
-
-
-    const reservationDates = <?php
-        echo wp_json_encode($reservation_dates);
-    ?>;
-
-
-    const $rows = $('.lx-system-row');
-
-    const reservationDraftStorageKey =
-        'lobix_reservation_draft_' + productId;
-
-    let pendingReservationDraft = null;
-
-    let initialAvailabilityReady = false;
-
-
-    /* =================================================
-       6. LIVE BOOKING MAP — نقشه زنده رزرو
-    ================================================= */
-
-    const $bookingMap = $container.find(
-        '[data-role="booking-map"]'
-    );
-
-    const $bookingMapCanvas = $bookingMap.find(
-        '[data-role="booking-map-canvas"]'
-    );
-
-    const $bookingMapViewport = $bookingMap.find(
-        '[data-role="booking-map-viewport"]'
-    );
-
-    const $bookingMapZoomStage = $bookingMap.find(
-        '[data-role="booking-map-zoom-stage"]'
-    );
-
-    let bookingMapZoom = 1;
-
-    let bookingMapNativeSize = {
-        width: 1000,
-        height: 700
-    };
-
-    const $bookingMapMessage = $bookingMap.find(
-        '[data-role="booking-map-message"]'
-    );
-
-    $bookingMap.attr({
-        'aria-hidden': 'true',
-        'role': 'dialog',
-        'aria-modal': 'true'
-    });
-
-    let bookingMapRequest = null;
-
-    let bookingMapRequestSeq = 0;
-
-    let bookingMapDevicesById = Object.create(null);
-
-    let bookingMapHasRegistry = false;
-
-    let activeMapVariantId = 0;
-
-    let lastBookingMapLayoutSignature = '';
-
-
-    /* =================================================
-       7. MAP SELECTION — هماهنگی نقشه و انتخاب سیستم‌ها
-    ================================================= */
-
-    function syncMapSelection() {
-
-        $bookingMapCanvas
-            .find('.lx-map-system[data-system-id]')
-            .each(function () {
-
-                const $tile = $(this);
-
-                const systemId = String(
-                    $tile.attr('data-system-id') || ''
+            const productId =
+                parseInt(
+                    $container.data('product-id'),
+                    10
                 );
-
-                if (!systemId) {
-
-                    $tile.removeClass(
-                        'lx-map-system--selected'
-                    );
-
-                    return;
-                }
-
-                const $activeRow = activeMapVariantId
-                    ? $rows
-                        .filter(
-                            '[data-variant-id="' +
-                            String(activeMapVariantId) +
-                            '"]'
-                        )
-                        .first()
-                    : $();
-
-                const $checkbox = $activeRow
-                    .find('.lx-device-check[data-system-id]')
-                    .filter(function () {
-
-                        return String(
-                            $(this).attr('data-system-id') || ''
-                        ) === systemId;
-
-                    })
-                    .first();
-
-                $tile.toggleClass(
-                    'lx-map-system--selected',
-                    $checkbox.length > 0 && $checkbox.is(':checked')
+			
+const bookingMapAjaxAction = 'lobix_product_booking_map';
+            const ajaxUrl =
+                <?php
+                echo wp_json_encode(
+                    admin_url(
+                        'admin-ajax.php'
+                    )
                 );
+                ?>;
 
+            function refreshReservationNonce() {
+                return $.ajax({
+                    url: ajaxUrl,
+                    type: 'POST',
+                    dataType: 'json',
+                    cache: false,
+                    headers: { 'Cache-Control': 'no-cache' },
+                    data: {
+                        action: 'lobix_product_refresh_reservation_nonce',
+                        product_id: productId,
+                        _request_time: Date.now()
+                    }
+                }).then(function(response) {
+                    if (!response || response.success !== true || !response.data || !response.data.nonce) {
+                        return $.Deferred().reject('nonce_refresh_failed').promise();
+                    }
+                    $('#lx-hidden-reservation-form [name="lx_reservation_nonce"]').val(response.data.nonce);
+                    return response.data.nonce;
+                });
+            }
+
+            // Refresh nonce on page load as well; cached HTML can contain an old one.
+            refreshReservationNonce().fail(function() {
+                console.warn('Lobix: initial reservation nonce refresh failed; it will retry before submit.');
             });
-    }
-</script>
+
+            const nonce =
+                <?php
+                echo wp_json_encode(
+                    wp_create_nonce(
+                        'lobix_product_availability_' .
+                        $product_id
+                    )
+                );
+                ?>;
+
+            let workStart =
+                parseInt(
+                    $container.data(
+                        'work-start'
+                    ),
+                    10
+                ) || 8;
+
+            let workEnd =
+                parseInt(
+                    $container.data(
+                        'work-end'
+                    ),
+                    10
+                ) || 24;
+
+            let workStartMinute = parseInt($container.attr('data-work-start-minute'), 10);
+            let workEndMinute = parseInt($container.attr('data-work-end-minute'), 10);
+            if (!Number.isFinite(workStartMinute)) workStartMinute = 600;
+            if (!Number.isFinite(workEndMinute)) workEndMinute = 1680;
+
+            let stockStatus =
+                String(
+                    $container.data(
+                        'stock-status'
+                    ) || 'instock'
+                );
+
+            let bookingMode =
+                String(
+                    $container.data(
+                        'booking-mode'
+                    ) || 'auto'
+                );
+
+            // زمان مرجع از سرور وردپرس؛ مستقل از ساعت و منطقه زمانی دستگاه مشتری.
+            const serverTimeAtLoad = parseInt($container.attr('data-server-now'), 10) || Math.floor(Date.now() / 1000);
+            const serverTimeOffsetMs = (serverTimeAtLoad * 1000) - Date.now();
+            const serverTimezone = String($container.attr('data-server-timezone') || 'UTC');
+
+            function getServerClockParts() {
+                const serverNow = new Date(Date.now() + serverTimeOffsetMs);
+                const parts = new Intl.DateTimeFormat('en-GB', {
+                    timeZone: serverTimezone,
+                    year: 'numeric', month: '2-digit', day: '2-digit',
+                    hour: '2-digit', minute: '2-digit', second: '2-digit',
+                    hourCycle: 'h23'
+                }).formatToParts(serverNow);
+                const values = {};
+                parts.forEach(part => { if (part.type !== 'literal') values[part.type] = part.value; });
+                return {
+                    date: values.year + '-' + values.month + '-' + values.day,
+                    hour: parseInt(values.hour, 10),
+                    minute: parseInt(values.minute, 10),
+                    second: parseInt(values.second, 10)
+                };
+            }
+
+            function isPastStartTime(dateIso, startMinute) {
+                if (!dateIso) return false;
+                const now = getServerClockParts();
+                const clockMinute = ((Number(startMinute) % 1440) + 1440) % 1440;
+                let slotDate = dateIso;
+                if (Number(startMinute) >= 1440) {
+                    const d = new Date(dateIso + 'T12:00:00Z');
+                    d.setUTCDate(d.getUTCDate() + Math.floor(Number(startMinute) / 1440));
+                    slotDate = d.toISOString().slice(0, 10);
+                }
+                if (slotDate < now.date) return true;
+                if (slotDate > now.date) return false;
+                return clockMinute <= (now.hour * 60 + now.minute);
+            }
+
+            let bookedSlots =
+                <?php
+                echo wp_json_encode(
+                    $booked_slots
+                );
+                ?> || {};
+
+            const reservationDates =
+                <?php
+                echo wp_json_encode(
+                    $reservation_dates
+                );
+                ?>;
+
+            const $rows =
+                $('.lx-system-row');
+            const reservationDraftStorageKey = 'lobix_reservation_draft_' + productId;
+            let pendingReservationDraft = null;
+            let initialAvailabilityReady = false;
+
+			/* =================================================
+ * LIVE BOOKING MAP — page-local AJAX, API 2.4.4 storage
+ * ================================================= */
+const $bookingMap = $container.find('[data-role="booking-map"]');
+const $bookingMapCanvas = $bookingMap.find('[data-role="booking-map-canvas"]');
+const $bookingMapViewport = $bookingMap.find('[data-role="booking-map-viewport"]');
+const $bookingMapZoomStage = $bookingMap.find('[data-role="booking-map-zoom-stage"]');
+let bookingMapZoom = 1;
+let bookingMapNativeSize = { width: 1000, height: 700 };
+const $bookingMapMessage = $bookingMap.find('[data-role="booking-map-message"]');
+$bookingMap.attr({'aria-hidden': 'true', 'role': 'dialog', 'aria-modal': 'true'});
+let bookingMapRequest = null;
+let bookingMapRequestSeq = 0;
+let bookingMapDevicesById = Object.create(null);
+let bookingMapDevicesByNumber = Object.create(null);
+let bookingMapDevicesByLabel = Object.create(null);
+let bookingMapHasRegistry = false;
+let activeMapVariantId = 0;
+let lastBookingMapLayoutSignature = '';
+
+function syncMapSelection() {
+    $bookingMapCanvas.find('.lx-map-system[data-system-id]').each(function () {
+        const $tile = $(this);
+        const systemId = String($tile.attr('data-system-id') || '');
+        if (!systemId) {
+            $tile.removeClass('lx-map-system--selected');
+            return;
+        }
+        const $activeRow = activeMapVariantId
+            ? $rows.filter('[data-variant-id="' + String(activeMapVariantId) + '"]').first()
+            : $();
+        const $checkbox = $activeRow.find('.lx-device-check[data-system-id]').filter(function () {
+            return String($(this).attr('data-system-id') || '') === systemId;
+        }).first();
+        $tile.toggleClass('lx-map-system--selected', $checkbox.length && $checkbox.is(':checked'));
+    });
+}
 
 function applyMapAvailabilityToPickers() {
     if (!bookingMapHasRegistry) return;
@@ -3268,23 +3148,41 @@ function renderBookingMap(response) {
         return;
     }
     const layout = data.layout;
-    const layoutWidth = Math.max(200, Number(layout.width) || 1000);
-    const layoutHeight = Math.max(200, Number(layout.height) || 700);
+    let layoutWidth = Math.max(200, Number(layout.width) || 1000);
+    let layoutHeight = Math.max(200, Number(layout.height) || 700);
 
     // Replace only the live status data on routine polls. Rebuilding the DOM
     // every 15 seconds caused a visible flash and reset the user's zoom/pan.
     bookingMapDevicesById = Object.create(null);
+    bookingMapDevicesByNumber = Object.create(null);
+    bookingMapDevicesByLabel = Object.create(null);
     data.devices.forEach(function (device) {
-        if (device && device.system_id) bookingMapDevicesById[String(device.system_id)] = device;
+        if (!device) return;
+        if (device.system_id) bookingMapDevicesById[String(device.system_id)] = device;
+        if (device.number !== undefined && device.number !== null) {
+            bookingMapDevicesByNumber[String(device.variation_id || 0) + ':' + String(device.number)] = device;
+            bookingMapDevicesByNumber[String(device.number)] = device;
+        }
+        if (device.label) bookingMapDevicesByLabel[String(device.label).trim().toLowerCase()] = device;
     });
     bookingMapHasRegistry = data.has_registry === true;
+
+    // Some older floor-plan layouts store a physical number instead of UUID.
+    // Expand the canvas to include every object so edge devices are not clipped.
+    (layout.objects || []).forEach(function(object) {
+        if (!object || typeof object !== 'object') return;
+        const x = Number(object.x) || 0;
+        const y = Number(object.y) || 0;
+        layoutWidth = Math.max(layoutWidth, Math.ceil(x + Math.max(1, Number(object.width) || 1) + 24));
+        layoutHeight = Math.max(layoutHeight, Math.ceil(y + Math.max(1, Number(object.height) || 1) + 24));
+    });
 
     const layoutSignature = JSON.stringify([layoutWidth, layoutHeight, activeMapVariantId, layout.objects]);
     const sameLayout = layoutSignature === lastBookingMapLayoutSignature &&
         $bookingMapCanvas.children().length > 0;
 
-    function getTilePresentation(systemId, objectLabel) {
-        const device = systemId ? bookingMapDevicesById[systemId] : null;
+    function getTilePresentation(systemId, objectLabel, fallbackDevice) {
+        const device = (systemId ? bookingMapDevicesById[systemId] : null) || fallbackDevice || null;
         let state = 'unknown';
         let statusText = 'وضعیت نامشخص';
         const belongsToActiveVariant = !!(
@@ -3343,7 +3241,7 @@ function renderBookingMap(response) {
     if (!layout.objects.length) {
         lastBookingMapLayoutSignature = layoutSignature;
         updateBookingMapZoomTo(previousZoom);
-        $bookingMapMessage.text('برای این گیمنت هنوز چیدمان نقشه ثبت نشده است؛ انتخاب دستگاه از فهرست همچنان فعال است.');
+        $bookingMapMessage.text('چیدمان نقشه برای محصول ' + String(data.product_id || productId) + ' پیدا نشد؛ اطلاعات دستگاه‌ها: ' + String(data.devices.length) + '.');
         applyMapAvailabilityToPickers();
         applyPendingReservationDraft();
         return;
@@ -3371,14 +3269,21 @@ function renderBookingMap(response) {
             return;
         }
         const systemId = String(object.system_id || '');
-        const view = getTilePresentation(systemId, object.label);
+        const objectNumber = object.system_number !== undefined ? object.system_number : (object.number !== undefined ? object.number : '');
+        const fallbackDevice = (objectNumber !== ''
+            ? (bookingMapDevicesByNumber[String(activeMapVariantId) + ':' + String(objectNumber)] || bookingMapDevicesByNumber[String(objectNumber)] || null)
+            : null) || (object.label ? bookingMapDevicesByLabel[String(object.label).trim().toLowerCase()] : null);
+        const resolvedSystemId = (systemId && bookingMapDevicesById[systemId])
+            ? systemId
+            : (fallbackDevice && fallbackDevice.system_id ? String(fallbackDevice.system_id) : systemId);
+        const view = getTilePresentation(resolvedSystemId, object.label, fallbackDevice);
         const $tile = $('<button type="button"></button>')
             .addClass('lx-map-system lx-map-system--' + view.state)
             .css(position)
             .attr('title', view.label + ' — ' + view.statusText)
             .attr('aria-label', view.label + '، ' + view.statusText)
             .prop('disabled', view.state !== 'free' || !systemId)
-            .attr('data-system-id', systemId);
+            .attr('data-system-id', resolvedSystemId);
         $('<strong></strong>').text(view.label).appendTo($tile);
         $('<small></small>').text(view.statusText).appendTo($tile);
         $bookingMapCanvas.append($tile);
@@ -3393,52 +3298,36 @@ function renderBookingMap(response) {
     applyMapAvailabilityToPickers();
     applyPendingReservationDraft();
 }
-
 function refreshBookingMap() {
-    if (!activeMapVariantId || !$bookingMap.hasClass('is-visible')) {
-        return;
-    }
-
+    if (!activeMapVariantId || !$bookingMap.hasClass('is-visible')) return;
     const dateIso = getSelectedDate();
-    const startMinute = getSelectedStartMinute();
-    const endMinute = getSelectedEndMinute();
-    const durationMinutes = getDurationMinutes();
-
-    if (
-        !dateIso ||
-        startMinute === null ||
-        endMinute === null ||
-        durationMinutes <= 0
-    ) {
-        if (bookingMapRequest && bookingMapRequest.readyState !== 4) {
-            bookingMapRequest.abort();
-        }
-
+    const selectedMinute = getSelectedTimeHour();
+    if (!dateIso || selectedMinute === null) {
+        if (bookingMapRequest && bookingMapRequest.readyState !== 4) bookingMapRequest.abort();
         bookingMapRequestSeq++;
         $bookingMapCanvas.empty();
-        $bookingMapMessage.text('تاریخ، ساعت شروع و پایان را انتخاب کنید.');
+        $bookingMapMessage.text('برای مشاهده وضعیت دستگاه‌ها، تاریخ و ساعت شروع را انتخاب کنید.');
         bookingMapDevicesById = Object.create(null);
         bookingMapHasRegistry = false;
         return;
     }
-
+    const durationMinutes = getDurationMinutes();
+    const startTime = minuteToClock(selectedMinute);
     const requestSeq = ++bookingMapRequestSeq;
-
-    if (bookingMapRequest && bookingMapRequest.readyState !== 4) {
-        bookingMapRequest.abort();
-    }
-
+    if (bookingMapRequest && bookingMapRequest.readyState !== 4) bookingMapRequest.abort();
     bookingMapRequest = $.ajax({
         url: ajaxUrl,
         type: 'POST',
         dataType: 'json',
         cache: false,
+        headers: { 'Cache-Control': 'no-cache' },
         data: {
             action: bookingMapAjaxAction,
+            _request_time: Date.now(),
             product_id: productId,
             date_iso: dateIso,
-            start_time: minutesToTime(startMinute),
-            end_time: minutesToTime(endMinute),
+            start_time: startTime,
+            hours: durationMinutes / 60,
             duration_minutes: durationMinutes,
             nonce: nonce
         }
@@ -3447,11 +3336,7 @@ function refreshBookingMap() {
         renderBookingMap(response);
     }).fail(function (xhr, status) {
         if (status === 'abort' || requestSeq !== bookingMapRequestSeq) return;
-
-        $bookingMapMessage.text(
-            'دریافت وضعیت نقشه ناموفق بود؛ فهرست دستگاه‌ها همچنان در دسترس است.'
-        );
-
+        $bookingMapMessage.text('دریافت وضعیت نقشه ناموفق بود؛ فهرست دستگاه‌ها همچنان در دسترس است.');
         applyPendingReservationDraft();
         console.error('Lobix booking map AJAX error:', xhr.responseText || status);
     });
@@ -3570,7 +3455,7 @@ function buildDevicePickers() {
 
             const $gameName = $('<span></span>')
                 .addClass('lx-game-visual-name')
-                .text('هنوز بازی انتخاب نشده');
+                .text('بدون انتخاب بازی');
 
             $gameVisual.append(
                 $gameImage,
@@ -3586,7 +3471,7 @@ function buildDevicePickers() {
             $gameSelect.append(
                 $('<option></option>')
                     .val('')
-                    .text('انتخاب بازی')
+                    .text('بازی دلخواه (اختیاری)')
             );
 
             games.forEach(function (game) {
@@ -3743,7 +3628,7 @@ function activateSystemType($row) {
     if (!nextId) return;
 
     const dateIso = getSelectedDate();
-    const selectedHour = getSelectedStartMinute();
+    const selectedHour = getSelectedTimeHour();
     if (!dateIso || selectedHour === null) {
         showMessage('ابتدا روز و ساعت شروع رزرو را انتخاب کنید.');
         return;
@@ -3884,30 +3769,23 @@ let availabilityLastResult = false;
              * BOOKED
              * ================================================= */
 
-            function getBooked(
-                dateIso,
-                hour,
-                variationId
-            ) {
-
-                if (
-                    !bookedSlots[dateIso] ||
-                    !bookedSlots[dateIso][hour]
-                ) {
-
-                    return 0;
+            function getBooked(dateIso, minuteCursor, variationId) {
+                const day = bookedSlots[dateIso] || {};
+                const intervals = day._intervals && day._intervals[variationId];
+                if (Array.isArray(intervals)) {
+                    let reserved = 0;
+                    intervals.forEach(function (item) {
+                        const start = parseInt(item.start_minute, 10);
+                        const end = parseInt(item.end_minute, 10);
+                        if (Number.isFinite(start) && Number.isFinite(end) && minuteCursor >= start && minuteCursor < end) {
+                            reserved += Math.max(1, parseInt(item.quantity, 10) || 1);
+                        }
+                    });
+                    return reserved;
                 }
-
-                return parseInt(
-                    bookedSlots[
-                        dateIso
-                    ][
-                        hour
-                    ][
-                        variationId
-                    ] || 0,
-                    10
-                ) || 0;
+                const hour = Math.floor((minuteCursor % 1440) / 60);
+                if (!day[hour]) return 0;
+                return parseInt(day[hour][variationId] || 0, 10) || 0;
             }
 
 
@@ -3930,261 +3808,207 @@ let availabilityLastResult = false;
             }
 
 
+            /* =================================================
+             * SELECTED TIME
+             * ================================================= */
 
-/* =================================================
- * SELECTED TIME — MINUTE BASED
- * ================================================= */
+            function getSelectedTimeHour() {
+                const value = $('#lx-start-time').val();
+                if (value === null || value === '') return null;
+                const minute = parseInt(value, 10);
+                return Number.isFinite(minute) ? minute : null;
+            }
 
-function getSelectedStartMinute() {
-    const $time = $('.lx-time-card.active');
+            function getDurationMinutes() {
+                const value = parseInt($('#lx-duration-minutes').val(), 10);
+                if (Number.isFinite(value) && value >= 15) return value;
+                return Math.max(15, Math.round((parseFloat($hoursInput.val()) || 1) * 60));
+            }
 
-    if (!$time.length) return null;
+            function formatDuration(minutes) {
+                const hours = Math.floor(minutes / 60);
+                const mins = minutes % 60;
+                if (hours && mins) return hours.toLocaleString('fa-IR') + ' ساعت و ' + mins.toLocaleString('fa-IR') + ' دقیقه';
+                if (hours) return hours.toLocaleString('fa-IR') + ' ساعت';
+                return mins.toLocaleString('fa-IR') + ' دقیقه';
+            }
 
-    const value = Number($time.attr('data-minute'));
+            function minuteToClock(minute) {
+                const clock = ((minute % 1440) + 1440) % 1440;
+                return String(Math.floor(clock / 60)).padStart(2, '0') + ':' + String(clock % 60).padStart(2, '0');
+            }
 
-    return Number.isFinite(value) ? value : null;
-}
+            function rebuildEndTimeOptions() {
+                const startMinute = getSelectedTimeHour();
+                const $end = $('#lx-end-time');
+                const previous = parseInt($end.val(), 10);
+                $end.empty();
+                if (startMinute === null) {
+                    $end.append($('<option>').val('').text('ابتدا ساعت شروع را انتخاب کنید')).prop('disabled', true);
+                    return;
+                }
+                const endLimit = parseInt($container.attr('data-work-end-minute'), 10) || 1680;
+                $end.append($('<option>').val('').text('انتخاب ساعت پایان'));
+                for (let endMinute = startMinute + 15; endMinute <= endLimit; endMinute += 15) {
+                    const option = $('<option>').val(endMinute).text(minuteToClock(endMinute) + (endMinute >= 1440 ? ' (روز بعد)' : ''));
+                    $end.append(option);
+                }
+                $end.prop('disabled', false);
+                if (previous > startMinute && previous <= endLimit && (previous - startMinute) % 15 === 0) $end.val(String(previous));
+                else $end.val(String(Math.min(startMinute + 60, endLimit)));
+                updateDurationFromEndTime();
+            }
 
-function getSelectedEndMinute() {
-    const value = Number($('#lx-end-time').val());
+            function updateDurationFromEndTime() {
+                const startMinute = getSelectedTimeHour();
+                const endMinute = parseInt($('#lx-end-time').val(), 10);
+                if (startMinute === null || !Number.isFinite(endMinute) || endMinute <= startMinute) return;
+                const duration = endMinute - startMinute;
+                $('#lx-duration-minutes').val(duration);
+                $hoursInput.val((duration / 60).toString());
+                $('#lx-duration-label').text(formatDuration(duration));
+            }
 
-    return Number.isFinite(value) ? value : null;
-}
+            function updateSystemTypeGate() {
+                const ready = !!getSelectedDate() && getSelectedTimeHour() !== null;
+                $container.toggleClass('lx-selection-ready', ready);
+                $container.find('[data-role="system-step-label"]').toggle(ready);
+                $rows.each(function () {
+                    const $row = $(this);
+                    $row.toggleClass('lx-selection-locked', !ready);
+                    $row.find('.lx-system-map-button')
+                        .prop('disabled', !ready)
+                        .attr('aria-disabled', ready ? 'false' : 'true');
+                });
+                $container.find('[data-role="system-selection-hint"]')
+                    .toggleClass('is-ready', ready)
+                    .text(ready
+                        ? 'حالا نوع سیستم را انتخاب کنید و از روی نقشه دستگاه‌های آزاد را مشخص کنید.'
+                        : 'لطفاً ابتدا تاریخ رزرو و ساعت شروع را انتخاب کنید تا امکان مشاهده و انتخاب سیستم‌ها فعال شود.');
+                if (!ready && $bookingMap.hasClass('is-visible')) closeBookingMap();
+            }
 
-function getDurationMinutes() {
-    const start = getSelectedStartMinute();
-    const end = getSelectedEndMinute();
 
-    if (start === null || end === null || end <= start) {
-        return 0;
-    }
+            /* =================================================
+             * RESERVATION DRAFT PERSISTENCE
+             * Keep date, time, duration, devices and per-device games
+             * across a same-tab browser refresh.
+             * ================================================= */
+            function persistReservationDraft() {
+                try {
+                    const selected = [];
+                    $rows.each(function () {
+                        const $row = $(this);
+                        $row.find('.lx-device-check:checked').each(function () {
+                            const $checkbox = $(this);
+                            const $option = $checkbox.closest('.lx-device-option');
+                            selected.push({
+                                variation_id: String($row.attr('data-variant-id') || ''),
+                                system_number: String($checkbox.attr('data-system-number') || ''),
+                                system_id: String($checkbox.attr('data-system-id') || ''),
+                                game_id: String($option.find('.lx-device-game').val() || '')
+                            });
+                        });
+                    });
+                    const draft = {
+                        version: 1,
+                        date_iso: getSelectedDate(),
+                        hour: getSelectedTimeHour(),
+                        start_minute: getSelectedTimeHour(),
+                        duration_minutes: getDurationMinutes(),
+                        hours: getDurationMinutes() / 60,
+                        selected: selected,
+                        saved_at: Date.now()
+                    };
+                    sessionStorage.setItem(reservationDraftStorageKey, JSON.stringify(draft));
+                } catch (e) {
+                    // Private browsing or blocked storage must not break booking.
+                }
+            }
 
-    return end - start;
-}
-
-// سازگاری موقت با توابع قدیمی که هنوز از این نام استفاده می‌کنند.
-function getSelectedTimeHour() {
-    const minute = getSelectedStartMinute();
-    return minute === null ? null : minute;
-}
-
-function updateSystemTypeGate() {
-    const ready =
-        !!getSelectedDate() &&
-        getSelectedStartMinute() !== null &&
-        getDurationMinutes() > 0;
-
-    $rows.each(function () {
-        const $row = $(this);
-
-        $row.toggleClass('lx-selection-locked', !ready);
-
-        $row.find('.lx-system-map-button')
-            .prop('disabled', !ready)
-            .attr('aria-disabled', ready ? 'false' : 'true');
-    });
-
-    $container.find('[data-role="system-selection-hint"]')
-        .toggleClass('is-ready', ready)
-        .text(
-            ready
-                ? 'حالا نوع سیستم را انتخاب کنید و از روی نقشه دستگاه‌های آزاد را مشخص کنید.'
-                : 'ابتدا تاریخ، ساعت شروع و ساعت پایان رزرو را انتخاب کنید.'
-        );
-
-    if (!ready && $bookingMap.hasClass('is-visible')) {
-        closeBookingMap();
-    }
-}
-
-/* =================================================
- * BOOKED — 15 MINUTE SLOTS
- * ================================================= */
-
-function getBooked(dateIso, minute, variationId) {
-    const dateData = bookedSlots[dateIso] || {};
-    const timeKey = minutesToTime(minute);
-    const slot = dateData[timeKey] ||
-        dateData[String(minute)] ||
-        dateData[String(Math.floor(minute / 60))] ||
-        {};
-
-    return Math.max(
-        0,
-        parseInt(slot[variationId], 10) || 0
-    );
-}
-
-/* =================================================
- * CAPACITY — EXACT MINUTES
- * ================================================= */
-
-function getMaxAvailableForWindow(
-    variationId,
-    startMinute,
-    durationMinutes,
-    capacity,
-    dateIso
-) {
-    const endMinute = startMinute + durationMinutes;
-    let minAvailable = Math.max(0, Number(capacity) || 0);
-
-    for (
-        let minute = startMinute;
-        minute < endMinute;
-        minute += 15
-    ) {
-        const booked = getBooked(dateIso, minute, variationId);
-        const available = Math.max(0, capacity - booked);
-
-        minAvailable = Math.min(minAvailable, available);
-    }
-
-    return minAvailable;
-}
-
-/* =================================================
- * END TIME OPTIONS
- * ================================================= */
-
-function rebuildEndTimes() {
-    const $end = $('#lx-end-time');
-    const start = getSelectedStartMinute();
-
-    $end.empty();
-
-    if (start === null) {
-        $end
-            .prop('disabled', true)
-            .append(
-                $('<option></option>')
-                    .val('')
-                    .text('ابتدا ساعت شروع را انتخاب کنید')
-            );
-
-        updatePrice();
-        return;
-    }
-
-    const previousEnd = Number($end.data('previous-value')) || 0;
-
-    $end
-        .prop('disabled', false)
-        .append(
-            $('<option></option>')
-                .val('')
-                .text('انتخاب ساعت پایان')
-        );
-
-    for (
-        let end = start + 15;
-        end <= workEnd;
-        end += 15
-    ) {
-        const time = minutesToTime(end);
-
-        $end.append(
-            $('<option></option>')
-                .val(String(end))
-                .text(time)
-        );
-    }
-
-    const validPrevious = previousEnd > start && previousEnd <= workEnd;
-
-    if (validPrevious) {
-        $end.val(String(previousEnd));
-    } else {
-        $end.val('');
-    }
-
-    $end.removeData('previous-value');
-
-    updatePrice();
-}
-
-/* =================================================
- * TIME GRID AVAILABILITY
- * ================================================= */
-
-function rebuildWorkHours() {
-    const $grid = $('.lx-time-grid');
-    const selected = getSelectedStartMinute();
-
-    $grid.empty();
-
-    for (
-        let minute = workStart;
-        minute < workEnd;
-        minute += 15
-    ) {
-        const time = minutesToTime(minute);
-
-        const $card = $('<button></button>')
-            .attr('type', 'button')
-            .addClass('lx-time-card')
-            .attr('data-minute', minute)
-            .attr('data-time', time)
-            .text(time);
-
-        if (selected === minute) {
-            $card.addClass('active');
-        }
-
-        $grid.append($card);
-    }
-
-    rebuildEndTimes();
-}
-
-/* =================================================
- * FULLY BOOKED START TIMES
- * ================================================= */
-
-function updateTimeAvailability() {
-    const dateIso = getSelectedDate();
-
-    if (!dateIso) return;
-
-    $('.lx-time-card').each(function () {
-        const $card = $(this);
-        const minute = Number($card.attr('data-minute'));
-
-        if (isPastStartTime(dateIso, minute)) {
-            $card
-                .removeClass('active')
-                .addClass('disabled-slot past-slot')
-                .attr('title', 'این زمان گذشته است');
-            return;
-        }
-
-        let hasCapacity = false;
-
-        if (stockStatus !== 'outofstock') {
-            $rows.each(function () {
-                const $row = $(this);
-                const variationId = Number($row.attr('data-variant-id'));
-                const capacity = Number($row.attr('data-capacity')) || 1;
-                const booked = getBooked(dateIso, minute, variationId);
-
-                if (capacity - booked > 0) {
-                    hasCapacity = true;
+            function restoreReservationDraft() {
+                try {
+                    const raw = sessionStorage.getItem(reservationDraftStorageKey);
+                    if (!raw) return false;
+                    const draft = JSON.parse(raw);
+                    if (!draft || draft.version !== 1 || !Array.isArray(draft.selected)) return false;
+                    if (draft.saved_at && (Date.now() - Number(draft.saved_at)) > (2 * 60 * 60 * 1000)) {
+                        sessionStorage.removeItem(reservationDraftStorageKey);
+                        return false;
+                    }
+                    const $date = $('.lx-date-card').filter(function () {
+                        return String($(this).attr('data-iso') || '') === String(draft.date_iso || '');
+                    }).first();
+                    if (!$date.length) {
+                        sessionStorage.removeItem(reservationDraftStorageKey);
+                        return false;
+                    }
+                    $('.lx-date-card').removeClass('active');
+                    $date.addClass('active');
+                    const savedStartMinute = draft.start_minute !== undefined ? parseInt(draft.start_minute, 10) : (draft.hour !== undefined ? parseInt(draft.hour, 10) * 60 : null);
+                    if (savedStartMinute !== null && Number.isFinite(savedStartMinute)) {
+                        const $time = $('#lx-start-time option').filter(function () {
+                            return parseInt($(this).attr('data-minute'), 10) === savedStartMinute;
+                        }).first();
+                        if ($time.length) {
+                            $('#lx-start-time').val(String(savedStartMinute));
+                            rebuildEndTimeOptions();
+                            if (draft.duration_minutes) $('#lx-end-time').val(String(savedStartMinute + parseInt(draft.duration_minutes, 10))).trigger('change');
+                        }
+                    }
+                    pendingReservationDraft = draft;
+                    return true;
+                } catch (e) {
+                    pendingReservationDraft = null;
                     return false;
                 }
-            });
-        }
+            }
 
-        $card.removeClass('past-slot');
+            function applyPendingReservationDraft() {
+                if (!initialAvailabilityReady || !pendingReservationDraft) return;
+                const draft = pendingReservationDraft;
+                pendingReservationDraft = null;
+                (draft.selected || []).forEach(function (saved) {
+                    const $row = $rows.filter(function () {
+                        return String($(this).attr('data-variant-id') || '') === String(saved.variation_id || '');
+                    }).first();
+                    if (!$row.length) return;
+                    let $checkbox = $();
+                    if (saved.system_id) {
+                        $checkbox = $row.find('.lx-device-check').filter(function () {
+                            return String($(this).attr('data-system-id') || '') === String(saved.system_id);
+                        }).first();
+                    } else {
+                        $checkbox = $row.find('.lx-device-check').filter(function () {
+                            return String($(this).attr('data-system-number') || '') === String(saved.system_number || '');
+                        }).first();
+                    }
+                    if (!$checkbox.length || $checkbox.prop('disabled')) return;
+                    $checkbox.prop('checked', true).trigger('change');
+                    const $game = $checkbox.closest('.lx-device-option').find('.lx-device-game');
+                    if (saved.game_id) {
+                        $game.val(String(saved.game_id)).trigger('change');
+                    }
+                });
+                persistReservationDraft();
+            }
 
-        if (hasCapacity) {
-            $card.removeClass('disabled-slot').removeAttr('title');
-        } else {
-            $card
-                .addClass('disabled-slot')
-                .attr('title', 'در این زمان ظرفیت وجود ندارد');
-        }
-    });
-}
+            /* =================================================
+             * MAX AVAILABLE
+             *
+             * ظرفیت در تمام ساعات مدت رزرو.
+             * ================================================= */
+
+            function getMaxAvailableForWindow(variationId, startMinute, durationMinutes, capacity, dateIso) {
+                let minAvailable = capacity;
+                const finishMinute = startMinute + durationMinutes;
+                for (let cursor = startMinute; cursor < finishMinute; cursor += 15) {
+                    const hour = Math.floor((cursor % 1440) / 60);
+                    const booked = getBooked(dateIso, cursor, variationId);
+                    minAvailable = Math.min(minAvailable, Math.max(0, capacity - booked));
+                }
+                return Math.max(0, minAvailable);
+            }
 
 
             /* =================================================
@@ -4192,44 +4016,22 @@ function updateTimeAvailability() {
              * ================================================= */
 
             function rebuildWorkHours() {
-
-                const $grid =
-                    $('.lx-time-grid');
-
-                $grid.empty();
-
-                for (
-                    let h = workStart;
-                    h < workEnd;
-                    h++
-                ) {
-
-                    const time =
-                        String(h)
-                        .padStart(
-                            2,
-                            '0'
-                        ) + ':00';
-
-                    $grid.append(
-
-                        $('<div></div>')
-                            .addClass(
-                                'lx-time-card'
-                            )
-                            .attr(
-                                'data-hour',
-                                h
-                            )
-                            .attr(
-                                'data-time',
-                                time
-                            )
-                            .text(
-                                time
-                            )
-
-                    );
+                const previousMinute = getSelectedTimeHour();
+                const $select = $('#lx-start-time');
+                $select.empty().append($('<option>').val('').text('انتخاب ساعت شروع'));
+                for (let minute = workStartMinute; minute < workEndMinute; minute += 15) {
+                    const time = minuteToClock(minute);
+                    $select.append($('<option>').val(String(minute)).attr('data-minute', minute).attr('data-time', time).text(time));
+                }
+                if (previousMinute !== null && previousMinute >= workStartMinute && previousMinute < workEndMinute) {
+                    $select.val(String(previousMinute));
+                    rebuildEndTimeOptions();
+                } else {
+                    $select.val('');
+                    $('#lx-end-time').empty().append($('<option>').val('').text('ابتدا ساعت شروع را انتخاب کنید')).prop('disabled', true);
+                    $('#lx-duration-minutes').val(60);
+                    $hoursInput.val(1);
+                    $('#lx-duration-label').text('۱ ساعت');
                 }
             }
 
@@ -4247,32 +4049,27 @@ function updateTimeAvailability() {
                     getSelectedDate();
 
                 if (!dateIso) {
+                    $('#lx-start-time').prop('disabled', true);
+                    $('#lx-start-time option[data-minute]').prop('disabled', true);
                     return;
                 }
+                $('#lx-start-time').prop('disabled', false);
 
-                $('.lx-time-card').each(
+                $('#lx-start-time option[data-minute]').each(
                     function() {
 
                         const $card =
                             $(this);
 
-                        const startHour =
-                            parseInt(
-                                $card.data(
-                                    'hour'
-                                ),
-                                10
-                            );
+                        const startHour = parseInt($card.attr('data-minute'), 10);
+                        if (!Number.isFinite(startHour)) return;
 
                         if (isPastStartTime(dateIso, startHour)) {
-                            $card
-                                .removeClass('active')
-                                .addClass('disabled-slot past-slot')
-                                .attr('title', 'این ساعت گذشته است و قابل انتخاب نیست');
+                            $card.prop('disabled', true).addClass('disabled-slot past-slot').attr('title', 'این ساعت گذشته است و قابل انتخاب نیست');
                             return;
                         }
 
-                        $card.removeClass('past-slot');
+                        $card.prop('disabled', false).removeClass('past-slot');
 
                         let hasCapacity =
                             false;
@@ -4309,18 +4106,9 @@ function updateTimeAvailability() {
                                             10
                                         ) || 1;
 
-                                    const booked =
-                                        getBooked(
-                                            dateIso,
-                                            startHour,
-                                            variationId
-                                        );
-
-                                    if (
-                                        capacity -
-                                        booked >
-                                        0
-                                    ) {
+                                    const durationForSlot = getDurationMinutes();
+                                    const availableForSlot = getMaxAvailableForWindow(variationId, startHour, durationForSlot, capacity, dateIso);
+                                    if (availableForSlot > 0) {
 
                                         hasCapacity =
                                             true;
@@ -4331,28 +4119,10 @@ function updateTimeAvailability() {
                             );
                         }
 
-                        if (
-                            hasCapacity
-                        ) {
-
-                            $card
-                                .removeClass(
-                                    'disabled-slot'
-                                )
-                                .removeAttr(
-                                    'title'
-                                );
-
+                        if (hasCapacity) {
+                            $card.prop('disabled', false).removeClass('disabled-slot').removeAttr('title');
                         } else {
-
-                            $card
-                                .addClass(
-                                    'disabled-slot'
-                                )
-                                .attr(
-                                    'title',
-                                    'این ساعت ظرفیت ندارد'
-                                );
+                            $card.prop('disabled', true).addClass('disabled-slot').attr('title', 'این ساعت ظرفیت ندارد');
                         }
                     }
                 );
@@ -4364,60 +4134,85 @@ function updateTimeAvailability() {
              * ================================================= */
 
 
-
 function validateAvailability() {
+
     const dateIso = getSelectedDate();
-    const startMinute = getSelectedStartMinute();
-    const durationMinutes = getDurationMinutes();
+
+    if (!dateIso) {
+        return;
+    }
 
     updateTimeAvailability();
 
-    if (!dateIso || startMinute === null) {
+    const selectedHour = getSelectedTimeHour();
+
+    const duration = getDurationMinutes();
+
+    /*
+     * هنوز ساعت شروع انتخاب نشده است.
+     */
+    if (selectedHour === null) {
+
         $rows.each(function () {
+
             const $row = $(this);
 
-            $row.data('current-available', 0)
+            $row
+                .data('current-available', 0)
                 .removeClass('disabled-sys');
 
             $row.find('.lx-stock-badge')
-                .text('ابتدا زمان رزرو را انتخاب کنید')
+                .text('یک ساعت را انتخاب کنید')
                 .css('color', '#94a3b8');
 
+            // تا انتخاب ساعت، همه منوهای بازی غیرفعال باشند.
             $row.find('.lx-device-check').each(function () {
-                const active = $(this).attr('data-system-active') !== '0';
-                $(this).prop('disabled', !active);
+                $(this).prop('disabled', $(this).attr('data-system-active') === '0');
+            });
+
+            $row.find('.lx-device-option').each(function () {
+
+                const $option = $(this);
+                const $checkbox = $option.find('.lx-device-check');
+                const $gameSelect = $option.find('.lx-device-game');
+                const isSelected = $checkbox.is(':checked');
+
+                $gameSelect
+                    .prop('disabled', !isSelected)
+                    .prop('required', false);
+
+                if (!isSelected) {
+                    $gameSelect.val('');
+                }
             });
         });
 
-        rebuildEndTimes();
         updatePrice();
         return;
     }
 
-    if (isPastStartTime(dateIso, startMinute)) {
-        $('.lx-time-card.active').removeClass('active');
-        $('#lx-end-time').val('').prop('disabled', true);
-        updateSystemTypeGate();
-        updatePrice();
-        return;
-    }
+    /*
+     * اگر ساعت انتخاب‌شده دیگر ظرفیت نداشته باشد.
+     */
+    const $activeTime = $('#lx-start-time option:selected');
 
-    const $activeTime = $('.lx-time-card.active');
+    if ($activeTime.prop('disabled')) {
 
-    if ($activeTime.hasClass('disabled-slot')) {
-        $activeTime.removeClass('active');
-        $('#lx-end-time').val('').prop('disabled', true);
+        $('#lx-start-time').val('');
 
         $rows.each(function () {
+
             const $row = $(this);
 
-            $row.data('current-available', 0)
+            $row
+                .data('current-available', 0)
                 .addClass('disabled-sys');
 
             $row.find('.lx-stock-badge')
-                .text('این زمان ظرفیت ندارد')
+                .text('این ساعت ظرفیت ندارد')
                 .css('color', '#e74c3c');
 
+            // انتخاب‌های قبلی پاک می‌شوند چون ظرفیت این ساعت صفر است.
             $row.find('.lx-device-check')
                 .prop('checked', false)
                 .prop('disabled', true);
@@ -4429,58 +4224,60 @@ function validateAvailability() {
                 .val('')
                 .prop('disabled', true)
                 .prop('required', false);
-        });
 
-        updateSystemTypeGate();
-        updatePrice();
-        return;
-    }
-
-    if (durationMinutes <= 0) {
-        $rows.each(function () {
-            $(this).find('.lx-stock-badge')
-                .text('ساعت پایان را انتخاب کنید')
-                .css('color', '#94a3b8');
+            $row.find('.lx-device-selection-status').text('');
         });
 
         updatePrice();
         return;
     }
 
-    const endMinute = startMinute + durationMinutes;
-
-    if (
-        startMinute < workStart ||
-        endMinute > workEnd ||
-        durationMinutes % 15 !== 0
-    ) {
-        $('#lx-end-time').val('');
-
-        showMessage('بازه انتخاب‌شده خارج از ساعت کاری گیمنت است.');
-        updatePrice();
-        return;
+    /*
+     * محدود کردن مدت رزرو به ساعات باقی‌مانده کاری.
+     */
+    const maxAllowedMinutes = Math.max(15, workEndMinute - selectedHour);
+    const effectiveDuration = Math.min(duration, maxAllowedMinutes);
+    if (effectiveDuration !== duration) {
+        $('#lx-end-time').val(String(selectedHour + effectiveDuration));
+        updateDurationFromEndTime();
     }
+    $noteHours.text('حداکثر زمان پایان: ' + minuteToClock(workEndMinute) + '؛ گام انتخاب ۱۵ دقیقه است.').show();
 
+    /*
+     * بررسی ظرفیت در تمام ساعات بازه رزرو.
+     */
     $rows.each(function () {
+
         const $row = $(this);
 
-        const variationId = Number($row.attr('data-variant-id'));
-        const capacity = Number($row.attr('data-capacity')) || 1;
+        const variationId = parseInt(
+            $row.attr('data-variant-id'),
+            10
+        );
 
-        const available = stockStatus === 'outofstock'
-            ? 0
-            : getMaxAvailableForWindow(
-                variationId,
-                startMinute,
-                durationMinutes,
-                capacity,
-                dateIso
-            );
+        const capacity = parseInt(
+            $row.attr('data-capacity'),
+            10
+        ) || 1;
+
+        const available = (
+            stockStatus === 'outofstock'
+        ) ? 0 : getMaxAvailableForWindow(
+            variationId,
+            selectedHour,
+            effectiveDuration,
+            capacity,
+            dateIso
+        );
 
         $row.data('current-available', available);
 
         if (available <= 0) {
-            $row.addClass('disabled-sys');
+
+            // این مدل در کل بازه ظرفیت ندارد.
+            $row
+                .addClass('disabled-sys')
+                .removeClass('active');
 
             $row.find('.lx-device-check')
                 .prop('checked', false)
@@ -4494,76 +4291,55 @@ function validateAvailability() {
                 .prop('disabled', true)
                 .prop('required', false);
 
+            $row.find('.lx-device-selection-status').text('');
+
             $row.find('.lx-stock-badge')
-                .text('تکمیل ظرفیت در این بازه')
+                .text('تکمیل ظرفیت')
                 .css('color', '#e74c3c');
 
-            return;
+        } else {
+
+            $row.removeClass('disabled-sys');
+
+            // انتخاب دستگاه در صورت وجود ظرفیت مجاز است.
+            $row.find('.lx-device-check').each(function () {
+                $(this).prop('disabled', $(this).attr('data-system-active') === '0');
+            });
+
+            /*
+             * نکته مهم:
+             * فقط بازی دستگاه انتخاب‌شده فعال می‌ماند.
+             */
+            $row.find('.lx-device-option').each(function () {
+
+                const $option = $(this);
+                const $checkbox = $option.find('.lx-device-check');
+                const $gameSelect = $option.find('.lx-device-game');
+
+                const isSelected = $checkbox.is(':checked');
+
+                $option.toggleClass('selected', isSelected);
+
+                $gameSelect
+                    .prop('disabled', !isSelected)
+                    .prop('required', false);
+
+                if (!isSelected) {
+                    $gameSelect.val('');
+                }
+            });
+
+            $row.find('.lx-stock-badge')
+                .text(
+                    'ظرفیت باقی‌مانده: ' +
+                    available.toLocaleString('fa-IR') +
+                    ' سیستم'
+                )
+                .css('color', '#2ecc71');
         }
-
-        $row.removeClass('disabled-sys');
-
-        $row.find('.lx-device-check').each(function () {
-            const $checkbox = $(this);
-            const systemActive = $checkbox.attr('data-system-active') !== '0';
-
-            $checkbox.prop('disabled', !systemActive);
-        });
-
-        $row.find('.lx-device-option').each(function () {
-            const $option = $(this);
-            const $checkbox = $option.find('.lx-device-check');
-            const $game = $option.find('.lx-device-game');
-            const selected = $checkbox.is(':checked');
-
-            $option.toggleClass('selected', selected);
-
-            $game
-                .prop('disabled', !selected)
-                .prop('required', selected);
-
-            if (!selected) {
-                $game.val('');
-            }
-        });
-
-        $row.find('.lx-stock-badge')
-            .text(
-                'ظرفیت باقی‌مانده در کل بازه: ' +
-                available.toLocaleString('fa-IR') +
-                ' سیستم'
-            )
-            .css('color', '#2ecc71');
     });
 
-    updateSystemTypeGate();
     updatePrice();
-}
-
-function updatePrice() {
-    let hourlyTotal = 0;
-
-    $rows.each(function () {
-        const $row = $(this);
-        const price = Number($row.attr('data-price')) || 0;
-        const selectedCount = $row.find('.lx-device-check:checked').length;
-
-        hourlyTotal += price * selectedCount;
-    });
-
-    const durationMinutes = getDurationMinutes();
-
-    // قیمت متناسب با مدت واقعی رزرو محاسبه می‌شود.
-    const total = durationMinutes > 0
-        ? Math.round(hourlyTotal * durationMinutes / 60)
-        : 0;
-
-    $priceTag.text(total.toLocaleString('fa-IR'));
-
-    $container.find('[data-role="reservation-duration"]')
-        .text(durationMinutes > 0 ? formatDuration(durationMinutes) : '—');
-
-    persistReservationDraft();
 }
 
             /* =================================================
@@ -4574,10 +4350,7 @@ function updatePrice() {
 
     let total = 0;
 
-    const hours = Math.max(
-        1,
-        parseInt($hoursInput.val(), 10) || 1
-    );
+    const hours = Math.max(0.25, getDurationMinutes() / 60);
 
     $rows.each(function () {
 
@@ -4636,10 +4409,12 @@ function updatePrice() {
                         dataType:
                             'json',
 
+                        headers: { 'Cache-Control': 'no-cache' },
                         data: {
 
                             action:
                                 'lobix_product_availability',
+                            _request_time: Date.now(),
 
                             product_id:
                                 productId,
@@ -4678,6 +4453,8 @@ function updatePrice() {
 
                             const oldEnd =
                                 workEnd;
+                            const oldStartMinute = workStartMinute;
+                            const oldEndMinute = workEndMinute;
 
                             const oldMode =
                                 bookingMode;
@@ -4697,6 +4474,10 @@ function updatePrice() {
                                     data.settings.work_end,
                                     10
                                 );
+
+                            if (data.settings.work_start_minute !== undefined) workStartMinute = parseInt(data.settings.work_start_minute, 10);
+                            if (data.settings.work_end_minute !== undefined) workEndMinute = parseInt(data.settings.work_end_minute, 10);
+                            $container.attr('data-work-start-minute', workStartMinute).attr('data-work-end-minute', workEndMinute);
 
                             bookingMode =
                                 String(
@@ -4769,10 +4550,10 @@ function updatePrice() {
                              */
 
                             if (
-                                oldStart !==
-                                workStart ||
-                                oldEnd !==
-                                workEnd
+                                oldStart !== workStart ||
+                                oldEnd !== workEnd ||
+                                oldStartMinute !== workStartMinute ||
+                                oldEndMinute !== workEndMinute
                             ) {
 
                                 rebuildWorkHours();
@@ -5003,7 +4784,7 @@ $(document).on(
             // فقط بازی همین دستگاه فعال می‌شود
             $gameSelect
                 .prop('disabled', false)
-                .prop('required', true);
+                .prop('required', false);
             $option.addClass('selected').removeClass('lx-device-hidden');
             $option.find('.lx-device-game-picker').stop(true, true).slideDown(120);
 
@@ -5069,17 +4850,8 @@ $(document).on(
             return;
         }
 
-        // برای دستگاه انتخاب‌شده، بازی الزامی است
-        if (!$select.val()) {
-
-            showMessage(
-                'برای هر سیستم انتخاب‌شده، بازی را مشخص کنید.'
-            );
-
-        } else {
-
-            showMessage('');
-        }
+        // انتخاب بازی اختیاری است؛ خالی ماندن فهرست مانع رزرو نمی‌شود.
+        showMessage('');
         persistReservationDraft();
     }
 );
@@ -5088,105 +4860,41 @@ $(document).on(
              * HOURS
              * ================================================= */
 
-            $hoursInput.on(
-                'input change',
-                function() {
+            $('#lx-end-time').on('change', function() {
+                updateDurationFromEndTime();
+                validateAvailability();
+                updateSystemTypeGate();
+                refreshBookingMap();
+                persistReservationDraft();
+            });
 
-                    const selectedHour =
-                        getSelectedTimeHour();
 
-                    let max =
-                        selectedHour !== null
-                            ? Math.max(
-                                1,
-                                workEnd -
-                                selectedHour
-                            )
-                            : (
-                                parseInt(
-                                    $(this).attr(
-                                        'max'
-                                    ),
-                                    10
-                                ) || 24
-                            );
-
-                    let value =
-                        parseInt(
-                            $(this).val(),
-                            10
-                        ) || 1;
-
-                    value =
-                        Math.max(
-                            1,
-                            Math.min(
-                                max,
-                                value
-                            )
-                        );
-
-                    $(this).val(
-                        value
-                    );
-
-                    validateAvailability();
-                    updateSystemTypeGate();
-					refreshBookingMap();
-                    persistReservationDraft();
-                }
-            );
 
 
             /* =================================================
-             * TIME CLICK
+             * START TIME SELECT
              * ================================================= */
 
-            $(document).on(
-                'click',
-                '.lx-time-card',
-                function() {
-
-                    const $card =
-                        $(this);
-
-                    const selectedDate = getSelectedDate();
-                    const clickedHour = parseInt($card.data('hour'), 10);
-                    if (isPastStartTime(selectedDate, clickedHour)) {
-                        showMessage('امکان انتخاب ساعت‌های گذشته وجود ندارد.', 3000);
-                        updateTimeAvailability();
-                        return;
-                    }
-
-                    if (
-                        $card.hasClass(
-                            'disabled-slot'
-                        )
-                    ) {
-
-                        showMessage(
-                            $card.hasClass('past-slot') ? 'این ساعت گذشته است.' : 'این ساعت ظرفیت کافی ندارد.',
-                            3000
-                        );
-
-                        return;
-                    }
-
-                    $('.lx-time-card')
-                        .removeClass(
-                            'active'
-                        );
-
-                    $card.addClass(
-                        'active'
-                    );
-
-                    validateAvailability();
-                    updateSystemTypeGate();
-					refreshBookingMap();
-                    persistReservationDraft();
+            $(document).on('change', '#lx-start-time', function() {
+                const $select = $(this);
+                const selectedDate = getSelectedDate();
+                const startMinute = parseInt($select.val(), 10);
+                const $option = $select.find('option:selected');
+                if (!$select.val() || !Number.isFinite(startMinute)) {
+                    $('#lx-end-time').empty().append($('<option>').val('').text('ابتدا ساعت شروع را انتخاب کنید')).prop('disabled', true);
+                    return;
                 }
-            );
+                if (!selectedDate || isPastStartTime(selectedDate, startMinute) || $option.prop('disabled')) {
+                    showMessage('این ساعت در دسترس نیست یا گذشته است.', 3000);
+                    $select.val('');
+                    return;
+                }
+                rebuildEndTimeOptions();
+                validateAvailability();
+                updateSystemTypeGate();
+                refreshBookingMap();
+                persistReservationDraft();
+            });
 
 
             /* =================================================
@@ -5294,8 +5002,7 @@ $(document).on(
                     const $selectedDate =
                         $('.lx-date-card.active');
 
-                    const $selectedTime =
-                        $('.lx-time-card.active');
+                    const $selectedTime = $('#lx-start-time option:selected');
 
 
                     if (
@@ -5312,9 +5019,8 @@ $(document).on(
 
                     if (
                         !$selectedTime.length ||
-                        $selectedTime.hasClass(
-                            'disabled-slot'
-                        )
+                        !$selectedTime.val() ||
+                        $selectedTime.prop('disabled')
                     ) {
 
                         showMessage(
@@ -5332,22 +5038,9 @@ $(document).on(
                             )
                         );
 
-                    const startHour =
-                        parseInt(
-                            $selectedTime.data(
-                                'hour'
-                            ),
-                            10
-                        );
-
-                    const duration =
-                        Math.max(
-                            1,
-                            parseInt(
-                                $hoursInput.val(),
-                                10
-                            ) || 1
-                        );
+                    const startHour = parseInt($selectedTime.attr('data-minute'), 10);
+                    const startTimeText = String($selectedTime.attr('data-time') || minuteToClock(startHour));
+                    const duration = getDurationMinutes();
 
 
                    /*
@@ -5412,13 +5105,10 @@ $rows.each(function () {
             return false;
         }
 
-        if (!gameId || !gameName) {
-            selectionError =
-                'لطفاً بازی موردنظر را برای سیستم «' +
-                systemNumber +
-                '» انتخاب کنید.';
-            return false;
-        }
+        // Game selection is optional. A zero game_id means the customer
+        // intentionally reserved the device without choosing a game.
+        const selectedGameId = gameId > 0 && gameName ? gameId : 0;
+        const selectedGameName = selectedGameId ? gameName : '';
 
         const systemId = String( $checkbox.attr('data-system-id') || '' );
         const physicalKey = systemId ? ('id:' + systemId) : (variantId + ':' + systemNumber);
@@ -5445,8 +5135,8 @@ $rows.each(function () {
             attrs: attrs,
             system_number: systemNumber,
             system_id: systemId,
-            game_id: gameId,
-            game_name: gameName
+            game_id: selectedGameId,
+            game_name: selectedGameName
         });
     });
 
@@ -5573,14 +5263,21 @@ refreshAvailabilityFromServer(function (ok) {
 
     if (!invalid) {
         systems.some(function(sys) {
-            for (let h = startHour; h < startHour + duration; h++) {
-                const slot = (bookedSlots[dateIso] && bookedSlots[dateIso][h]) || {};
-                const idBusy = sys.system_id && slot._physical_ids && slot._physical_ids[sys.id] && slot._physical_ids[sys.id][sys.system_id];
-                const numberBusy = slot._physical && slot._physical[sys.id] && slot._physical[sys.id][sys.system_number];
-                if (idBusy || numberBusy) {
-                    invalid = { name: sys.name + ' / ' + sys.system_number, available: 0 };
-                    return true;
-                }
+            const day = bookedSlots[dateIso] || {};
+            const intervals = (day._intervals && day._intervals[sys.id]) || [];
+            const selectedEnd = startHour + duration;
+            const conflict = intervals.some(function(item) {
+                const a = parseInt(item.start_minute, 10);
+                const b = parseInt(item.end_minute, 10);
+                if (!Number.isFinite(a) || !Number.isFinite(b) || a >= selectedEnd || startHour >= b) return false;
+                const sameId = sys.system_id && item.system_id && String(sys.system_id) === String(item.system_id);
+                const sameNumber = item.system_number && String(item.system_number) === String(sys.system_number);
+                const legacyUnassigned = !item.system_id && !item.system_number;
+                return !!(sameId || sameNumber || legacyUnassigned);
+            });
+            if (conflict) {
+                invalid = { name: sys.name + ' / ' + sys.system_number, available: 0 };
+                return true;
             }
             return false;
         });
@@ -5626,15 +5323,13 @@ refreshAvailabilityFromServer(function (ok) {
                              * انتقال اطلاعات به PHP.
                              */
 
-                            $('#lx-hidden-hours')
-                                .val(
-                                    duration
-                                );
+                            $('#lx-hidden-hours').val((duration / 60).toString());
+                            $('#lx-hidden-duration-minutes').val(duration);
 
                             $('#lx-hidden-time')
                                 .val(
-                                    $selectedTime.data(
-                                        'time'
+                                    $selectedTime.attr(
+                                        'data-time'
                                     ) ||
                                     $selectedTime.text()
                                 );
@@ -5664,7 +5359,15 @@ refreshAvailabilityFromServer(function (ok) {
                              * Submit واقعی.
                              */
 
-                            $hiddenForm.submit();
+                            refreshReservationNonce().done(function() {
+                                $hiddenForm.trigger('submit');
+                            }).fail(function() {
+                                $submitBtn
+                                    .text('ادامه رزرو و پرداخت')
+                                    .css('opacity', '1')
+                                    .prop('disabled', false);
+                                showMessage('دریافت مجوز تازه برای ثبت رزرو ناموفق بود. اتصال اینترنت را بررسی و دوباره تلاش کنید.');
+                            });
 
                         }
                     );
@@ -5745,9 +5448,10 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
 
         $systems = json_decode( $systems_json, true );
 
-        $hours = isset( $_POST['hours'] )
-            ? absint( $_POST['hours'] )
-            : 0;
+        $duration_minutes = isset( $_POST['duration_minutes'] )
+            ? absint( $_POST['duration_minutes'] )
+            : ( isset( $_POST['hours'] ) ? (int) round( (float) wp_unslash( $_POST['hours'] ) * 60 ) : 0 );
+        $hours = $duration_minutes / 60;
 
         $time = isset( $_POST['time'] )
             ? sanitize_text_field(
@@ -5784,7 +5488,7 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
         }
 
         /*
-         * قفل کوتاه‌مدت هم‌نام با قفل API 2.4.2؛ برای جلوگیری از ثبت هم‌زمان
+         * قفل کوتاه‌مدت هم‌نام با قفل API 2.4.4؛ برای جلوگیری از ثبت هم‌زمان
          * رزرو آنلاین با رزرو/ویرایش دستی API روی همان دیتابیس.
          */
         global $wpdb;
@@ -5802,7 +5506,7 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
          * اعتبارسنجی مدت رزرو
          */
 
-        if ( $hours < 1 || $hours > 24 ) {
+        if ( $duration_minutes < 15 || $duration_minutes > 1440 || ( $duration_minutes % 15 ) !== 0 ) {
             wc_add_notice(
                 'مدت رزرو نامعتبر است.',
                 'error'
@@ -5868,7 +5572,7 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
         if (
             $start_hour < 0 ||
             $start_hour > 23 ||
-            $start_minute !== 0
+            ( $start_minute % 15 ) !== 0
         ) {
             wc_add_notice(
                 'ساعت شروع رزرو معتبر نیست.',
@@ -5931,16 +5635,19 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
          * کنترل ساعات کاری
          */
 
-        $work_start = (int) $settings['work_start'];
-        $work_end = (int) $settings['work_end'];
+        $work_start_minute = (int) $settings['work_start_minute'];
+        $work_end_minute = (int) $settings['work_end_minute'];
+        $requested_start_minute = ( $start_hour * 60 ) + $start_minute;
+        if ( $work_end_minute > 1440 && $requested_start_minute < $work_start_minute ) $requested_start_minute += 1440;
+        // Normalize from the exact minute value; never let a legacy hour-only
+        // value leak into cart/checkout display data.
+        $time = lobix_reservation_minutes_to_clock( $requested_start_minute );
+        $end_minute_absolute = $requested_start_minute + $duration_minutes;
+        $end_time_label = lobix_reservation_minutes_to_clock( $end_minute_absolute ) . ( $end_minute_absolute >= 1440 ? ' (روز بعد)' : '' );
 
         if (
-            $work_start < 0 ||
-            $work_end > 24 ||
-            $work_start >= $work_end ||
-            $start_hour < $work_start ||
-            $start_hour >= $work_end ||
-            ( $start_hour + $hours ) > $work_end
+            $requested_start_minute < $work_start_minute ||
+            ( $requested_start_minute + $duration_minutes ) > $work_end_minute
         ) {
             wc_add_notice(
                 'این بازه خارج از ساعات کاری گیمنت است.',
@@ -5989,8 +5696,10 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
 
         // جلوگیری قطعی از ثبت رزرو برای ساعت گذشته؛ حتی اگر درخواست از مرورگر دست‌کاری شود.
         try {
+            $requested_start_date = $date_iso;
+            if ( $requested_start_minute >= 1440 ) $requested_start_date = ( new DateTimeImmutable( $date_iso, wp_timezone() ) )->modify( '+1 day' )->format( 'Y-m-d' );
             $requested_start = new DateTimeImmutable(
-                $date_iso . ' ' . sprintf( '%02d:00:00', $start_hour ),
+                $requested_start_date . ' ' . sprintf( '%02d:%02d:00', $start_hour, $start_minute ),
                 wp_timezone()
             );
             $server_now = new DateTimeImmutable( 'now', wp_timezone() );
@@ -6012,7 +5721,7 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
         $booked = lobix_product_get_booked_slots(
             $product_id,
             $date_iso,
-            $hours
+            1
         );
 
         $reservation_session_key = lobix_reservation_get_session_key();
@@ -6071,16 +5780,14 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
 
             $cart_start = (int) $cart_time_match[1];
             $cart_minute = (int) $cart_time_match[2];
-            $cart_hours = max(
-                1,
-                absint( $cart_item['lx_hours'] )
-            );
+            $cart_duration_minutes = isset( $cart_item['lx_duration_minutes'] ) ? max( 15, (int) $cart_item['lx_duration_minutes'] ) : max( 60, (int) round( (float) $cart_item['lx_hours'] * 60 ) );
+            $cart_has_persisted_start = isset( $cart_item['lx_start_minute'] ) && is_numeric( $cart_item['lx_start_minute'] );
+            $cart_start_minute = $cart_has_persisted_start ? (int) $cart_item['lx_start_minute'] : ( $cart_start * 60 ) + $cart_minute;
+            $cart_settings = lobix_product_get_settings( $product_id );
+            if ( ! $cart_has_persisted_start && (int) $cart_settings['work_end_minute'] > 1440 && $cart_start_minute < (int) $cart_settings['work_start_minute'] ) $cart_start_minute += 1440;
+            $cart_hours = $cart_duration_minutes / 60;
 
-            if (
-                $cart_start < 0 ||
-                $cart_start > 23 ||
-                $cart_minute !== 0
-            ) {
+            if ( $cart_start < 0 || $cart_start > 23 || ( $cart_minute % 15 ) !== 0 ) {
                 continue;
             }
 
@@ -6097,10 +5804,19 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
                 : '';
             $cart_system_id = isset( $cart_item['lx_system_id'] )
                 ? sanitize_text_field( (string) $cart_item['lx_system_id'] ) : '';
+            if ( ! isset( $booked[$date_iso]['_intervals'][$cart_variation_id] ) ) $booked[$date_iso]['_intervals'][$cart_variation_id] = array();
+            $booked[$date_iso]['_intervals'][$cart_variation_id][] = array(
+                'start_minute' => $cart_start_minute,
+                'end_minute' => $cart_start_minute + $cart_duration_minutes,
+                'duration_minutes' => $cart_duration_minutes,
+                'quantity' => max( 1, absint( $cart_item['quantity'] ?? 1 ) ),
+                'system_id' => $cart_system_id,
+                'system_number' => $cart_system_number,
+            );
 
             for (
                 $cart_hour = $cart_start;
-                $cart_hour < ( $cart_start + $cart_hours );
+                $cart_hour < ( $cart_start + (int) ceil( $cart_duration_minutes / 60 ) );
                 $cart_hour++
             ) {
 
@@ -6194,11 +5910,10 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
             if (
                 ! $variation_id ||
                 $quantity !== 1 ||
-                $system_number === '' ||
-                ! $game_id
+                $system_number === ''
             ) {
                 wc_add_notice(
-                    'برای هر سیستم باید شماره فیزیکی، بازی و تعداد معتبر انتخاب شده باشد.',
+                    'برای هر سیستم باید شماره فیزیکی و تعداد معتبر انتخاب شده باشد.',
                     'error'
                 );
                 return;
@@ -6269,7 +5984,7 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
             }
 
             /*
-             * تطبیق شناسه پایدار با رجیستری واقعی API 2.4.2.
+             * تطبیق شناسه پایدار با رجیستری واقعی API 2.4.4.
              * در نسخه‌های قدیمی بدون شناسه، فقط از رجیستری موجود resolve می‌کنیم؛
              * هرگز system_id ساختگی تولید نمی‌شود.
              */
@@ -6325,8 +6040,11 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
             $selected_physical_numbers[$physical_key] = true;
 
             /*
-             * بازی باید از فهرست بازی‌های مجاز این تنوع باشد.
+             * اگر مشتری بازی انتخاب کرده باشد، باید از فهرست مجاز همین تنوع باشد.
+             * انتخاب نکردن بازی مجاز است و game_id برابر صفر ذخیره می‌شود.
              */
+            $validated_game_name = '';
+            if ( $game_id > 0 ) {
 
             if (
                 ! function_exists(
@@ -6429,6 +6147,7 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
                 );
                 return;
             }
+            } // end optional game validation
 
             /*
              * ذخیره شمارش تنوع‌ها برای کنترل ظرفیت کلی
@@ -6462,98 +6181,49 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
             return;
         }
 
-        /*
-         * بررسی اشغال بودن شماره فیزیکی در تمام ساعت‌های رزرو
-         */
-
+        /* بررسی تداخل دستگاه در تمام بازه، با دقت ۱۵ دقیقه و پشتیبانی از رزروهای قدیمی. */
         foreach ( $validated_systems as $sys ) {
-
-            $variation_id = $sys['variation_id'];
-            $system_number = $sys['system_number'];
-
-            for (
-                $hour = $start_hour;
-                $hour < ( $start_hour + $hours );
-                $hour++
-            ) {
-
-                $physical_ids = $booked[$date_iso][$hour]['_physical_ids'][$variation_id] ?? [];
-                $physical_bookings = $booked[$date_iso][$hour]['_physical'][$variation_id] ?? [];
-                $system_id_busy = ! empty( $sys['system_id'] ) && is_array( $physical_ids ) && isset( $physical_ids[$sys['system_id']] );
-                $system_number_busy = false;
-                if ( is_array( $physical_bookings ) ) {
-                    foreach ( $physical_bookings as $booked_number => $is_busy ) {
-                        if ( $is_busy && lobix_reservation_system_number_key( $booked_number ) === lobix_reservation_system_number_key( $system_number ) ) {
-                            $system_number_busy = true;
-                            break;
-                        }
-                    }
+            $variation_id = (int) $sys['variation_id'];
+            $target_number = lobix_reservation_system_number_key( $sys['system_number'] );
+            $target_id = (string) ( $sys['system_id'] ?? '' );
+            $conflict = false;
+            foreach ( (array) ( $booked[$date_iso]['_intervals'][$variation_id] ?? array() ) as $interval ) {
+                $interval_start = (int) ( $interval['start_minute'] ?? 0 );
+                $interval_end = (int) ( $interval['end_minute'] ?? ( $interval_start + 60 ) );
+                if ( $interval_start >= ( $requested_start_minute + $duration_minutes ) || $requested_start_minute >= $interval_end ) continue;
+                $same_id = $target_id !== '' && ! empty( $interval['system_id'] ) && hash_equals( $target_id, (string) $interval['system_id'] );
+                $same_number = $target_number !== '' && ! empty( $interval['system_number'] ) && lobix_reservation_system_number_key( $interval['system_number'] ) === $target_number;
+                $legacy_unassigned = empty( $interval['system_id'] ) && empty( $interval['system_number'] );
+                if ( $same_id || $same_number || $legacy_unassigned ) { $conflict = true; break; }
+            }
+            if ( ! $conflict ) {
+                $legacy_device = array( 'variation_id' => $variation_id, 'system_id' => $target_id, 'label' => $sys['system_number'], 'number' => $sys['system_number'] );
+                for ( $cursor = $requested_start_minute; $cursor < $requested_start_minute + $duration_minutes; $cursor += 15 ) {
+                    if ( lobix_reservation_device_is_booked( $booked, $date_iso, $cursor, $legacy_device ) ) { $conflict = true; break; }
                 }
-
-                if ( $system_id_busy || $system_number_busy ) {
-                    wc_add_notice(
-                        'سیستم شماره «' .
-                        esc_html( $system_number ) .
-                        '» در ساعت ' .
-                        sprintf( '%02d:00', $hour ) .
-                        ' قبلاً رزرو شده است. لطفاً سیستم دیگری انتخاب کنید.',
-                        'error'
-                    );
-                    return;
-                }
+            }
+            if ( $conflict ) {
+                wc_add_notice( 'سیستم شماره «' . esc_html( $sys['system_number'] ) . '» در بخشی از بازه انتخابی قبلاً رزرو شده است. لطفاً دستگاه دیگری انتخاب کنید.', 'error' );
+                return;
             }
         }
 
-        /*
-         * بررسی ظرفیت کلی هر تنوع در تمام ساعت‌های بازه
-         */
-
+        /* بررسی ظرفیت هر تنوع در تمام بازه‌های ۱۵ دقیقه‌ای. */
         foreach ( $variation_counts as $variation_id => $selection ) {
-
-            $capacity = max(
-                0,
-                (int) lobix_product_get_capacity(
-                    (int) $variation_id,
-                    $product_id
-                )
-            );
-
+            $capacity = max( 0, (int) lobix_product_get_capacity( (int) $variation_id, $product_id ) );
             $minimum_available = $capacity;
-
-            for (
-                $hour = $start_hour;
-                $hour < ( $start_hour + $hours );
-                $hour++
-            ) {
-
-                $reserved = isset(
-                    $booked[$date_iso][$hour][$variation_id]
-                )
-                    ? absint(
-                        $booked[$date_iso][$hour][$variation_id]
-                    )
-                    : 0;
-
-                $available = max(
-                    0,
-                    $capacity - $reserved
-                );
-
-                $minimum_available = min(
-                    $minimum_available,
-                    $available
-                );
+            for ( $cursor = $requested_start_minute; $cursor < $requested_start_minute + $duration_minutes; $cursor += 15 ) {
+                $reserved = 0;
+                foreach ( (array) ( $booked[$date_iso]['_intervals'][$variation_id] ?? array() ) as $interval ) {
+                    $interval_start = (int) ( $interval['start_minute'] ?? 0 );
+                    $interval_end = (int) ( $interval['end_minute'] ?? ( $interval_start + 60 ) );
+                    if ( $cursor >= $interval_start && $cursor < $interval_end ) $reserved += max( 1, (int) ( $interval['quantity'] ?? 1 ) );
+                }
+                $available = max( 0, $capacity - $reserved );
+                $minimum_available = min( $minimum_available, $available );
             }
-
             if ( $selection['count'] > $minimum_available ) {
-                wc_add_notice(
-                    'ظرفیت «' .
-                    esc_html( $selection['name'] ) .
-                    '» برای این بازه کافی نیست. ظرفیت باقی‌مانده: ' .
-                    $minimum_available .
-                    ' سیستم.',
-                    'error'
-                );
+                wc_add_notice( 'ظرفیت «' . esc_html( $selection['name'] ) . '» برای این بازه کافی نیست. ظرفیت باقی‌مانده: ' . $minimum_available . ' سیستم.', 'error' );
                 return;
             }
         }
@@ -6565,7 +6235,7 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
             wc_add_notice( 'نشست رزرو شما معتبر نیست. صفحه را تازه‌سازی کنید و دوباره تلاش کنید.', 'error' );
             return;
         }
-        $hold_result = lobix_reservation_claim_holds( $product_id, $date_iso, $start_hour, $hours, $validated_systems, $reservation_session_key );
+        $hold_result = lobix_reservation_claim_holds( $product_id, $date_iso, $requested_start_minute, $duration_minutes, $validated_systems, $reservation_session_key );
         if ( is_wp_error( $hold_result ) ) {
             wc_add_notice( $hold_result->get_error_message(), 'error' );
             return;
@@ -6603,22 +6273,27 @@ if ( ! function_exists( 'lobix_product_handle_reservation_submit' ) ) {
 
             $cart_item_data = [
                 'lx_hours'         => $hours,
+                'lx_duration_minutes' => $duration_minutes,
                 'lx_date_iso'      => $date_iso,
                 'lx_start_time'    => $time,
+                'lx_start_minute'  => $requested_start_minute,
                 'lx_system_number' => $sys['system_number'],
                 'lx_system_id'     => $sys['system_id'],
                 'lx_hold_keys'     => $sys['hold_keys'],
                 'lx_game_id'       => $sys['game_id'],
                 'lx_game_name'     => $sys['game_name'],
 
-                'lx_display_data'  => [
-                    'سیستم'       => $sys['name'],
-                    'شماره سیستم' => $sys['system_number'],
-                    'بازی'        => $sys['game_name'],
-                    'زمان شروع'   => $time,
-                    'تاریخ'       => $date,
-                    'مدت رزرو'    => $hours . ' ساعت',
-                ],
+                'lx_display_data'  => array_merge(
+                    [
+                        'سیستم'       => $sys['name'],
+                        'شماره سیستم' => $sys['system_number'],
+                        'زمان شروع'   => $time,
+                        'زمان پایان'  => $end_time_label,
+                        'تاریخ'       => $date,
+                        'مدت رزرو'    => floor( $duration_minutes / 60 ) . ' ساعت' . ( ( $duration_minutes % 60 ) ? ' و ' . ( $duration_minutes % 60 ) . ' دقیقه' : '' ),
+                    ],
+                    $sys['game_name'] !== '' ? [ 'بازی' => $sys['game_name'] ] : []
+                ),
             ];
 
             $cart_items_to_add[] = [
@@ -6727,9 +6402,9 @@ if (
                 continue;
             }
 
-            $hours = isset($cart_item['lx_hours'])
-                ? max(1, absint($cart_item['lx_hours']))
-                : 1;
+            $hours = isset($cart_item['lx_duration_minutes'])
+                ? max(15, (int) $cart_item['lx_duration_minutes']) / 60
+                : ( isset($cart_item['lx_hours']) ? max(0.25, (float) $cart_item['lx_hours']) : 1 );
 
             $variation = wc_get_product(
                 absint($cart_item['variation_id'])
@@ -6877,14 +6552,16 @@ if (
                 )
             );
         }
+        if (isset($values['lx_start_minute'])) {
+            $item->update_meta_data('_lx_start_minute', max(0, (int) $values['lx_start_minute']));
+        }
 
-        // Save reservation duration.
+        // Save legacy hours and exact API 2.4.3 duration.
         if (isset($values['lx_hours'])) {
-
-            $item->update_meta_data(
-                '_lx_hours',
-                max(1, absint($values['lx_hours']))
-            );
+            $item->update_meta_data('_lx_hours', (float) $values['lx_hours']);
+        }
+        if (isset($values['lx_duration_minutes'])) {
+            $item->update_meta_data('_lx_duration_minutes', max(15, (int) $values['lx_duration_minutes']));
         }
 
         // Save physical system number.
@@ -6898,7 +6575,7 @@ if (
             );
         }
 
-        // Save stable physical system ID. API 2.4.2 continues to read the legacy number.
+        // Save stable physical system ID. API 2.4.4 continues to read the legacy number.
         if (isset($values['lx_system_id']) && $values['lx_system_id'] !== '') {
             $item->update_meta_data( '_lx_system_id', sanitize_text_field( (string) $values['lx_system_id'] ) );
         }
@@ -6927,3 +6604,4 @@ if (
         }
     }
 }
+
