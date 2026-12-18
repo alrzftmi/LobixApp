@@ -46,8 +46,10 @@ final class LOBIX_Gamenet_Dashboard_Rewrite {
             'order' => 'ASC',
         );
         if (!self::is_main_admin($user)) {
+            // هر حساب مدیر گیم‌نت فقط یک مجموعه را در پنل خودش می‌بیند.
             $args['meta_key'] = self::OWNER_META;
             $args['meta_value'] = (string) $user->ID;
+            $args['numberposts'] = 1;
         }
         return array_values(array_filter(array_map('absint', (array) get_posts($args))));
     }
@@ -726,12 +728,44 @@ final class LOBIX_Gamenet_Dashboard_Rewrite {
             }));
             $('#lbxgd-map-status').textContent='نقشه بروزرسانی شد · '+(data.server_time||'');
           }
+          let mapRequestController = null;
           async function refreshMap(){
             const date=$('#lbxgd-map-date').value,time=$('#lbxgd-map-time').value,duration=$('#lbxgd-map-duration').value;
             if(!date||!time)return;
+
+            // درخواست قبلی را لغو می‌کنیم تا پاسخ قدیمی جای اطلاعات جدید را نگیرد.
+            if(mapRequestController){mapRequestController.abort();}
+            mapRequestController=new AbortController();
+            const requestController=mapRequestController;
+
             $('#lbxgd-map-status').textContent='در حال بروزرسانی…';
-            const url=new URL(mapUrl); url.searchParams.set('product_id',productId);url.searchParams.set('date_iso',date);url.searchParams.set('start_time',time);url.searchParams.set('duration_minutes',duration);
-            try{const res=await fetch(url.toString(),{credentials:'same-origin'});const json=await res.json();if(!res.ok||!json.success)throw new Error(json.message||json.code||'دریافت نقشه ناموفق بود');renderMap(json);}catch(e){$('#lbxgd-map-status').textContent='نقشه در دسترس نیست: '+e.message;$('#lbxgd-map-canvas').innerHTML='<div class="lbxgd-muted">'+escapeHtml(e.message)+'</div>';}
+            const url=new URL(mapUrl);
+            url.searchParams.set('product_id',productId);
+            url.searchParams.set('date_iso',date);
+            url.searchParams.set('start_time',time);
+            url.searchParams.set('duration_minutes',duration);
+
+            try{
+              const res=await fetch(url.toString(),{
+                method:'GET',
+                credentials:'same-origin',
+                cache:'no-store',
+                headers:{'Cache-Control':'no-cache'},
+                signal:requestController.signal
+              });
+              const json=await res.json();
+              if(!res.ok||!json.success)throw new Error(json.message||json.code||'دریافت نقشه ناموفق بود');
+              if(json.product_id!==undefined && Number(json.product_id)!==Number(productId)){
+                throw new Error('اطلاعات دریافتی مربوط به این گیمنت نیست.');
+              }
+              if(requestController!==mapRequestController)return;
+              renderMap(json);
+            }catch(e){
+              if(e.name==='AbortError')return;
+              if(requestController!==mapRequestController)return;
+              $('#lbxgd-map-status').textContent='نقشه در دسترس نیست: '+e.message;
+              $('#lbxgd-map-canvas').innerHTML='<div class="lbxgd-muted">'+escapeHtml(e.message)+'</div>';
+            }
           }
           $('#lbxgd-map-refresh').addEventListener('click',refreshMap);['lbxgd-map-date','lbxgd-map-time','lbxgd-map-duration'].forEach(id=>$('#'+id).addEventListener('change',refreshMap));
           async function refreshSchedule(){
@@ -760,7 +794,7 @@ final class LOBIX_Gamenet_Dashboard_Rewrite {
           function resetManual(){const f=$('#lbxgd-manual-form');if(!f)return;f.reset();$('#lbxgd-edit-id').value='';$('#lbxgd-manual-title').textContent='ثبت رزرو تلفنی / حضوری';f.querySelectorAll('input[name="manual_system_ids[]"]').forEach(x=>x.checked=false);}
           $('#lbxgd-manual-reset').addEventListener('click',resetManual);
           bindEditButtons();
-          refreshMap();refreshSchedule();setInterval(refreshMap,30000);setInterval(refreshSchedule,30000);
+          refreshMap();refreshSchedule();setInterval(refreshMap,15000);setInterval(refreshSchedule,30000);
         })();
         </script>
         <?php return ob_get_clean();
