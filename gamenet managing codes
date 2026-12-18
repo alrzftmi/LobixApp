@@ -870,7 +870,7 @@ final class LOBIX_Gamenet_Dashboard_Rewrite {
               renderBookingList(json.data.groups||[]);bindEditButtons();refreshScheduleDateLabels();
             }catch(e){$('#lbxgd-updated').textContent='خطا در بروزرسانی';}
           }
-          function refreshScheduleDateLabels(){root.querySelectorAll('.lbxgd-schedule thead th small').forEach(el=>{const t=el.textContent.trim();if(/^\\d{4}-\\d{2}-\\d{2}$/.test(t))el.textContent=toJalali(t);});}
+          function refreshScheduleDateLabels(){root.querySelectorAll('.lbxgd-schedule thead th small').forEach(el=>{const t=el.textContent.trim();if(/^\d{4}-\d{2}-\d{2}$/.test(t))el.textContent=toJalali(t);});}
           function renderBookingList(groups){
             const host=$('#lbxgd-booking-list');if(!host)return;
             if(!groups.length){host.innerHTML='<div class="lbxgd-muted">در این بازه رزروی ثبت نشده است.</div>';return;}
