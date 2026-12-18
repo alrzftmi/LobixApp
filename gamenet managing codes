@@ -691,42 +691,70 @@ final class LOBIX_Gamenet_Dashboard_Rewrite {
           root.querySelectorAll('[data-close]').forEach(b=>b.addEventListener('click',()=>{const p=$('#lbxgd-'+b.dataset.close+'-panel');if(p)p.hidden=true;}));
           function escapeHtml(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[c]));}
           function renderMap(data){
-            const host=$('#lbxgd-map-canvas'); const w=Number(data.layout?.width||layout.width||1000), h=Number(data.layout?.height||layout.height||700);
-            const devMap={}; (data.devices||[]).forEach(d=>devMap[d.system_id]=d);
-            const objects=data.layout?.objects||layout.objects||[];
+            const host=$('#lbxgd-map-canvas');
+            const w=Number(data.layout?.width||layout.width||1000);
+            const h=Number(data.layout?.height||layout.height||700);
+            const devices=Array.isArray(data.devices)?data.devices:[];
+            const devMap=new Map();
+            devices.forEach(d=>{
+              if(d.system_id!==undefined && d.system_id!==null){
+                devMap.set(String(d.system_id),d);
+              }
+            });
+
+            // نقشه فقط از روی چیدمان ذخیره‌شده ساخته می‌شود؛
+            // سیستم‌های بدون جایگاه نباید به شکل شبکه‌ای کنار هم نمایش داده شوند.
+            const apiObjects=Array.isArray(data.layout?.objects)?data.layout.objects:[];
+            const savedObjects=Array.isArray(layout.objects)?layout.objects:[];
+            const objects=apiObjects.length?apiObjects:savedObjects;
+
             if(!objects.length){
-              host.innerHTML='<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(100px,1fr));gap:8px">'+(data.devices||[]).map(d=>'<button type="button" class="lbxgd-map-device '+escapeHtml(d.status||'off')+'" data-map-system="'+escapeHtml(d.system_id)+'" style="position:relative;min-height:62px" '+(!d.active?'disabled':'')+'><b>'+escapeHtml(d.label)+'</b><small>'+escapeHtml(d.status==='free'?'آزاد':d.status==='reserved'?'رزرو شده':d.status==='in_use'?'در حال استفاده':'خاموش')+'</small></button>').join('')+'</div>';
-              host.querySelectorAll('[data-map-system]').forEach(btn=>btn.addEventListener('click',()=>{const id=btn.dataset.mapSystem,cb=root.querySelector('input[name="manual_system_ids[]"][value="'+CSS.escape(id)+'"]');if(cb){cb.checked=!cb.checked;btn.classList.toggle('selected',cb.checked);$('#lbxgd-manual-date').value=$('#lbxgd-map-date').value;$('#lbxgd-manual-time').value=$('#lbxgd-map-time').value;$('#lbxgd-manual-duration').value=$('#lbxgd-map-duration').value;$('#lbxgd-manual-panel').hidden=false;}}));
-              $('#lbxgd-map-status').textContent='فهرست سیستم‌ها بروزرسانی شد · '+(data.server_time||'');return;
+              host.innerHTML='<div class="lbxgd-muted" style="padding:18px;text-align:center">برای این گیمنت چیدمان ذخیره‌شده‌ای پیدا نشد. ابتدا سیستم‌ها را در نقشه سالن جای‌گذاری و ذخیره کنید.</div>';
+              $('#lbxgd-map-status').textContent='چیدمان نقشه موجود نیست';
+              return;
             }
+
             const renderedSystemIds=new Set();
-            let html=`<div class="lbxgd-map-stage" style="width:${w}px;height:${h}px">`;
+            let html='<div class="lbxgd-map-stage" style="position:relative;width:'+w+'px;height:'+h+'px;min-width:'+w+'px;min-height:'+h+'px">';
             objects.forEach(o=>{
-              const x=Number(o.x||0),y=Number(o.y||0),ow=Number(o.width||80),oh=Number(o.height||55),rot=Number(o.rotation||0),label=escapeHtml(o.label||'');
-              if(o.system_id && devMap[o.system_id]){
-                renderedSystemIds.add(String(o.system_id));
-                const d=devMap[o.system_id],status=d.status||'off',active=!!d.active;
-                html+=`<button type="button" class="lbxgd-map-device ${status}" data-map-system="${escapeHtml(d.system_id)}" style="left:${x}px;top:${y}px;width:${Math.max(30,ow)}px;height:${Math.max(26,oh)}px;transform:rotate(${rot}deg)" ${!active?'disabled':''}><b>${escapeHtml(d.label||label)}</b><small>${status==='free'?'آزاد':status==='reserved'?'رزرو شده':status==='in_use'?'در حال استفاده':'خاموش'}</small></button>`;
-              } else {
-                const room=String(o.type||'').toLowerCase().includes('room')||String(o.type||'').toLowerCase().includes('section');
-                html+=`<div class="lbxgd-map-object ${room?'room':''}" style="left:${x}px;top:${y}px;width:${ow}px;height:${oh}px;transform:rotate(${rot}deg)">${label}</div>`;
+              const x=Number(o.x||0),y=Number(o.y||0);
+              const ow=Number(o.width||80),oh=Number(o.height||55);
+              const rot=Number(o.rotation||0);
+              const label=escapeHtml(o.label||'');
+              const type=String(o.type||'').toLowerCase();
+              const systemId=o.system_id!==undefined&&o.system_id!==null?String(o.system_id):'';
+              const device=systemId?devMap.get(systemId):null;
+              const isSystem=!!systemId || type==='system' || type==='physical_system';
+
+              if(isSystem && device){
+                renderedSystemIds.add(systemId);
+                const status=device.status||'off';
+                const active=device.active===undefined?true:!!device.active;
+                const statusLabel=status==='free'?'آزاد':status==='reserved'?'رزرو شده':status==='in_use'?'در حال استفاده':'خاموش';
+                html+='<button type="button" class="lbxgd-map-device '+escapeHtml(status)+'" data-map-system="'+escapeHtml(systemId)+'" style="position:absolute;left:'+x+'px;top:'+y+'px;width:'+Math.max(30,ow)+'px;height:'+Math.max(26,oh)+'px;transform:rotate('+rot+'deg)" '+(!active?'disabled':'')+'><b>'+escapeHtml(device.label||device.number||label||'سیستم')+'</b><small>'+statusLabel+'</small></button>';
+              }else if(!isSystem){
+                const room=type.includes('room')||type.includes('section');
+                html+='<div class="lbxgd-map-object '+(room?'room':'')+'" style="position:absolute;left:'+x+'px;top:'+y+'px;width:'+ow+'px;height:'+oh+'px;transform:rotate('+rot+'deg)">'+label+'</div>';
               }
             });
             html+='</div>';
-            const unplaced=(data.devices||[]).filter(d=>!renderedSystemIds.has(String(d.system_id)));
-            if(unplaced.length){
-              html+='<div class="lbxgd-map-unplaced"><div class="lbxgd-map-unplaced-title">سیستم‌های ثبت‌شده بدون جایگاه روی نقشه</div><div class="lbxgd-map-unplaced-grid">'+unplaced.map(d=>{
-                const status=d.status||'off';
-                const statusLabel=status==='free'?'آزاد':status==='reserved'?'رزرو شده':status==='in_use'?'در حال استفاده':'خاموش';
-                return '<button type="button" class="lbxgd-map-device '+escapeHtml(status)+'" data-map-system="'+escapeHtml(d.system_id)+'" '+(!d.active?'disabled':'')+'><b>'+escapeHtml(d.label||'سیستم')+'</b><small>'+statusLabel+'</small></button>';
-              }).join('')+'</div></div>';
-            }
             host.innerHTML=html;
+
             host.querySelectorAll('[data-map-system]').forEach(btn=>btn.addEventListener('click',()=>{
-              const id=btn.dataset.mapSystem, cb=root.querySelector('input[name="manual_system_ids[]"][value="'+CSS.escape(id)+'"]');
-              if(cb){cb.checked=!cb.checked;btn.classList.toggle('selected',cb.checked);$('#lbxgd-manual-date').value=$('#lbxgd-map-date').value;$('#lbxgd-manual-time').value=$('#lbxgd-map-time').value;$('#lbxgd-manual-duration').value=$('#lbxgd-map-duration').value;$('#lbxgd-manual-panel').hidden=false;}
+              const id=btn.dataset.mapSystem;
+              const cb=root.querySelector('input[name="manual_system_ids[]"][value="'+CSS.escape(id)+'"]');
+              if(cb){
+                cb.checked=!cb.checked;
+                btn.classList.toggle('selected',cb.checked);
+                $('#lbxgd-manual-date').value=$('#lbxgd-map-date').value;
+                $('#lbxgd-manual-time').value=$('#lbxgd-map-time').value;
+                $('#lbxgd-manual-duration').value=$('#lbxgd-map-duration').value;
+                $('#lbxgd-manual-panel').hidden=false;
+              }
             }));
-            $('#lbxgd-map-status').textContent='نقشه بروزرسانی شد · '+(data.server_time||'');
+
+            const missing=devices.filter(d=>!renderedSystemIds.has(String(d.system_id)));
+            $('#lbxgd-map-status').textContent='نقشه بروزرسانی شد · '+(data.server_time||'')+(missing.length?' · '+missing.length+' سیستم هنوز در چیدمان جای‌گذاری نشده':'');
           }
           let mapRequestController = null;
           async function refreshMap(){
