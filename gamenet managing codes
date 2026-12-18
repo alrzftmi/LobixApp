@@ -36,7 +36,33 @@ final class LOBIX_Gamenet_Dashboard_Rewrite {
         return ($user && user_can($user, 'manage_options')) || (function_exists('lobix_is_main_admin') && lobix_is_main_admin());
     }
 
+    private static function owned_products($user) {
+        if (!$user || empty($user->ID)) return array();
+        $args = array(
+            'post_type' => 'product',
+            'post_status' => array('publish', 'private', 'draft', 'pending'),
+            'numberposts' => 1,
+            'fields' => 'ids',
+            'orderby' => 'title',
+            'order' => 'ASC',
+            'meta_key' => self::OWNER_META,
+            'meta_value' => (string) $user->ID,
+        );
+        return array_values(array_filter(array_map('absint', (array) get_posts($args))));
+    }
+
+    private static function is_gamenet_manager($user) {
+        return !empty(self::owned_products($user));
+    }
+
     private static function user_products($user) {
+        // اگر به حساب کاربر گیمنتی تخصیص داده شده باشد، حتی با نقش Administrator
+        // فقط همان گیمنت نمایش داده می‌شود؛ مدیر اصلیِ بدون تخصیص همچنان همه را می‌بیند.
+        $owned = self::owned_products($user);
+        if ($owned) return array($owned[0]);
+
+        if (!self::is_main_admin($user)) return array();
+
         $args = array(
             'post_type' => 'product',
             'post_status' => array('publish', 'private', 'draft', 'pending'),
@@ -45,19 +71,16 @@ final class LOBIX_Gamenet_Dashboard_Rewrite {
             'orderby' => 'title',
             'order' => 'ASC',
         );
-        if (!self::is_main_admin($user)) {
-            // هر حساب مدیر گیم‌نت فقط یک مجموعه را در پنل خودش می‌بیند.
-            $args['meta_key'] = self::OWNER_META;
-            $args['meta_value'] = (string) $user->ID;
-            $args['numberposts'] = 1;
-        }
         return array_values(array_filter(array_map('absint', (array) get_posts($args))));
     }
 
     private static function can_manage_product($user, $product_id) {
         if (!$user || !$product_id || get_post_type($product_id) !== 'product') return false;
-        if (self::is_main_admin($user)) return true;
-        return (int) get_post_meta($product_id, self::OWNER_META, true) === (int) $user->ID;
+        // حسابی که مدیر یک گیمنت است، از دسترسی گسترده نقش وردپرس عبور نمی‌کند.
+        if (self::is_gamenet_manager($user)) {
+            return (int) get_post_meta($product_id, self::OWNER_META, true) === (int) $user->ID;
+        }
+        return self::is_main_admin($user);
     }
 
     private static function time_value($value, $fallback) {
