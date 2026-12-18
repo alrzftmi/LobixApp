@@ -692,47 +692,55 @@ final class LOBIX_Gamenet_Dashboard_Rewrite {
           function escapeHtml(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[c]));}
           function renderMap(data){
             const host=$('#lbxgd-map-canvas');
-            const w=Number(data.layout?.width||layout.width||1000);
-            const h=Number(data.layout?.height||layout.height||700);
-            const devices=Array.isArray(data.devices)?data.devices:[];
+            const apiLayout=data && data.layout && typeof data.layout==='object' ? data.layout : null;
+            const apiObjects=apiLayout && Array.isArray(apiLayout.objects) ? apiLayout.objects : null;
+            const apiDevices=Array.isArray(data.devices) ? data.devices : null;
+
+            // نقشه فقط و فقط از پاسخ public/booking-map در API.php خوانده می‌شود.
+            // هیچ fallback محلی یا چیدمان شبکه‌ای برای سیستم‌ها وجود ندارد.
+            if(!apiLayout || !apiObjects || !apiDevices){
+              host.innerHTML='<div class="lbxgd-muted" style="padding:18px;text-align:center">ساختار پاسخ API برای نقشه معتبر نیست. پاسخ باید شامل layout.objects و devices باشد.</div>';
+              $('#lbxgd-map-status').textContent='ساختار پاسخ API نامعتبر است';
+              return;
+            }
+
+            if(!apiObjects.length){
+              host.innerHTML='<div class="lbxgd-muted" style="padding:18px;text-align:center">API نقشه‌ای برای این گیمنت برنگرداند. ابتدا چیدمان سالن را در نقشه مدیریت سیستم‌ها ذخیره کنید.</div>';
+              $('#lbxgd-map-status').textContent='نقشه در API خالی است';
+              return;
+            }
+
+            const w=Math.max(200,Number(apiLayout.width)||1000);
+            const h=Math.max(200,Number(apiLayout.height)||700);
             const devMap=new Map();
-            devices.forEach(d=>{
-              if(d.system_id!==undefined && d.system_id!==null){
+            apiDevices.forEach(d=>{
+              if(d && d.system_id!==undefined && d.system_id!==null){
                 devMap.set(String(d.system_id),d);
               }
             });
 
-            // نقشه فقط از روی چیدمان ذخیره‌شده ساخته می‌شود؛
-            // سیستم‌های بدون جایگاه نباید به شکل شبکه‌ای کنار هم نمایش داده شوند.
-            const apiObjects=Array.isArray(data.layout?.objects)?data.layout.objects:[];
-            const savedObjects=Array.isArray(layout.objects)?layout.objects:[];
-            const objects=apiObjects.length?apiObjects:savedObjects;
-
-            if(!objects.length){
-              host.innerHTML='<div class="lbxgd-muted" style="padding:18px;text-align:center">برای این گیمنت چیدمان ذخیره‌شده‌ای پیدا نشد. ابتدا سیستم‌ها را در نقشه سالن جای‌گذاری و ذخیره کنید.</div>';
-              $('#lbxgd-map-status').textContent='چیدمان نقشه موجود نیست';
-              return;
-            }
-
             const renderedSystemIds=new Set();
             let html='<div class="lbxgd-map-stage" style="position:relative;width:'+w+'px;height:'+h+'px;min-width:'+w+'px;min-height:'+h+'px">';
-            objects.forEach(o=>{
-              const x=Number(o.x||0),y=Number(o.y||0);
-              const ow=Number(o.width||80),oh=Number(o.height||55);
-              const rot=Number(o.rotation||0);
+            apiObjects.forEach(o=>{
+              if(!o || typeof o!=='object')return;
+              const x=Number(o.x)||0,y=Number(o.y)||0;
+              const ow=Math.max(1,Number(o.width)||80),oh=Math.max(1,Number(o.height)||55);
+              const rot=Number(o.rotation)||0;
               const label=escapeHtml(o.label||'');
               const type=String(o.type||'').toLowerCase();
-              const systemId=o.system_id!==undefined&&o.system_id!==null?String(o.system_id):'';
-              const device=systemId?devMap.get(systemId):null;
-              const isSystem=!!systemId || type==='system' || type==='physical_system';
+              let systemId=o.system_id!==undefined&&o.system_id!==null?String(o.system_id):'';
+              if(!systemId && o.id!==undefined && devMap.has(String(o.id)))systemId=String(o.id);
+              const isSystem=!!systemId || type==='system' || type==='physical_system' || type==='device';
 
-              if(isSystem && device){
-                renderedSystemIds.add(systemId);
-                const status=device.status||'off';
-                const active=device.active===undefined?true:!!device.active;
-                const statusLabel=status==='free'?'آزاد':status==='reserved'?'رزرو شده':status==='in_use'?'در حال استفاده':'خاموش';
-                html+='<button type="button" class="lbxgd-map-device '+escapeHtml(status)+'" data-map-system="'+escapeHtml(systemId)+'" style="position:absolute;left:'+x+'px;top:'+y+'px;width:'+Math.max(30,ow)+'px;height:'+Math.max(26,oh)+'px;transform:rotate('+rot+'deg)" '+(!active?'disabled':'')+'><b>'+escapeHtml(device.label||device.number||label||'سیستم')+'</b><small>'+statusLabel+'</small></button>';
-              }else if(!isSystem){
+              if(isSystem){
+                const device=systemId?devMap.get(systemId):null;
+                if(device)renderedSystemIds.add(systemId);
+                const status=device?(device.status||'off'):'off';
+                const active=device?(device.active===undefined?true:!!device.active):false;
+                const deviceLabel=device?(device.label||device.number||label||'سیستم'):(label||'سیستم ثبت‌نشده در API');
+                const statusLabel=status==='free'?'آزاد':status==='reserved'?'رزرو شده':status==='in_use'?'در حال استفاده':'خاموش / عدم تطابق';
+                html+='<button type="button" class="lbxgd-map-device '+escapeHtml(status)+'" data-map-system="'+escapeHtml(systemId)+'" style="position:absolute;left:'+x+'px;top:'+y+'px;width:'+ow+'px;height:'+oh+'px;transform:rotate('+rot+'deg)" '+(!device||!active?'disabled':'')+'><b>'+escapeHtml(deviceLabel)+'</b><small>'+statusLabel+'</small></button>';
+              }else{
                 const room=type.includes('room')||type.includes('section');
                 html+='<div class="lbxgd-map-object '+(room?'room':'')+'" style="position:absolute;left:'+x+'px;top:'+y+'px;width:'+ow+'px;height:'+oh+'px;transform:rotate('+rot+'deg)">'+label+'</div>';
               }
@@ -742,7 +750,7 @@ final class LOBIX_Gamenet_Dashboard_Rewrite {
 
             host.querySelectorAll('[data-map-system]').forEach(btn=>btn.addEventListener('click',()=>{
               const id=btn.dataset.mapSystem;
-              const cb=root.querySelector('input[name="manual_system_ids[]"][value="'+CSS.escape(id)+'"]');
+              const cb=Array.from(root.querySelectorAll('input[name="manual_system_ids[]"]')).find(input=>input.value===id);
               if(cb){
                 cb.checked=!cb.checked;
                 btn.classList.toggle('selected',cb.checked);
@@ -753,8 +761,8 @@ final class LOBIX_Gamenet_Dashboard_Rewrite {
               }
             }));
 
-            const missing=devices.filter(d=>!renderedSystemIds.has(String(d.system_id)));
-            $('#lbxgd-map-status').textContent='نقشه بروزرسانی شد · '+(data.server_time||'')+(missing.length?' · '+missing.length+' سیستم هنوز در چیدمان جای‌گذاری نشده':'');
+            const missing=apiDevices.filter(d=>!renderedSystemIds.has(String(d.system_id)));
+            $('#lbxgd-map-status').textContent='نقشه از API دریافت شد · '+(data.server_time||'')+(missing.length?' · '+missing.length+' سیستم در چیدمان API جای‌گذاری نشده':'');
           }
           let mapRequestController = null;
           async function refreshMap(){
