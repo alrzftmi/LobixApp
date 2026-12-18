@@ -1,0 +1,6318 @@
+
+/*--------------------------------------------------------------
+LOBIX - GAMENET DASHBOARD
+نسخه بازنویسی شده - پشتیبانی کامل از رزرو چندسیستمی
+
+ویژگی‌های رزرو دستی:
+- چند نوع سیستم در یک رزرو
+- تعداد جداگانه برای هر نوع سیستم
+- کنترل ظرفیت واقعی هر سیستم
+- کنترل ظرفیت رزروهای آنلاین + دستی
+- ویرایش کامل رزرو چندسیستمی
+- حذف کامل رزرو چندسیستمی
+- سازگاری با رزروهای دستی قدیمی
+--------------------------------------------------------------*/
+
+
+/*==============================================================
+  HELPER: جزئیات Variation
+==============================================================*/
+
+function lobix_get_order_item_variation_details( $item ) {
+
+    if ( ! $item instanceof WC_Order_Item_Product ) {
+        return '';
+    }
+
+    $details = [];
+
+    $variation_id = $item->get_variation_id();
+
+    if ( $variation_id ) {
+
+        $variation = wc_get_product( $variation_id );
+
+        if ( $variation && $variation->is_type( 'variation' ) ) {
+
+            $attributes = $variation->get_attributes();
+
+            foreach ( $attributes as $attribute_name => $attribute_value ) {
+
+                if ( empty( $attribute_value ) ) {
+                    continue;
+                }
+
+                $taxonomy = str_replace( 'attribute_', '', $attribute_name );
+                $label    = wc_attribute_label( $taxonomy );
+
+                if ( taxonomy_exists( $taxonomy ) ) {
+
+                    $term = get_term_by(
+                        'slug',
+                        $attribute_value,
+                        $taxonomy
+                    );
+
+                    if ( $term && ! is_wp_error( $term ) ) {
+                        $attribute_value = $term->name;
+                    }
+                }
+
+                $details[] = $label . ' : ' . $attribute_value;
+            }
+        }
+    }
+
+    return implode( ' | ', $details );
+}
+
+
+/*==============================================================
+  HELPER: ترجمه وضعیت سفارش
+==============================================================*/
+
+function lobix_translate_order_status( $status ) {
+
+    $map = [
+        'pending'    => 'در انتظار پرداخت',
+        'processing' => 'در حال پردازش',
+        'completed'  => 'تکمیل شده',
+        'cancelled'  => 'لغو شده',
+        'on-hold'    => 'در انتظار بررسی',
+        'refunded'   => 'بازپرداخت شده',
+        'failed'     => 'ناموفق'
+    ];
+
+    return $map[ $status ] ?? $status;
+}
+
+
+/*==============================================================
+  HELPER: دریافت ظرفیت یک Variation
+==============================================================*/
+
+function lobix_get_variation_capacity( $var_id, $variations_data ) {
+
+    $var_id = absint( $var_id );
+
+    if ( isset( $variations_data[ $var_id ] ) ) {
+        return max( 1, absint( $variations_data[ $var_id ]['capacity'] ) );
+    }
+
+    return 1;
+}
+
+
+/*==============================================================
+  HELPER: استخراج ساعت شروع از Meta سفارش
+==============================================================*/
+
+function lobix_get_order_booking_start_hour( $item ) {
+
+    foreach ( $item->get_formatted_meta_data( '' ) as $meta ) {
+
+        $key = urldecode(
+            wp_strip_all_tags( $meta->display_key )
+        );
+
+        $value = urldecode(
+            wp_strip_all_tags( $meta->display_value )
+        );
+
+        if (
+            stripos( $key, 'ساعت' ) !== false ||
+            stripos( $key, 'start' ) !== false ||
+            stripos( $key, 'زمان' ) !== false
+        ) {
+
+            if (
+                preg_match(
+                    '/(\d{1,2})[:\.]?(\d{2})?/',
+                    $value,
+                    $matches
+                )
+            ) {
+
+                return sprintf(
+                    '%02d',
+                    intval( $matches[1] )
+                );
+            }
+        }
+    }
+
+    return null;
+}
+
+
+/*==============================================================
+  HELPER: شمارش رزروهای موجود برای یک سیستم / روز / ساعت
+
+  شامل:
+  - رزروهای دستی
+  - رزروهای سایت
+
+  exclude_id برای زمان ویرایش استفاده می‌شود.
+==============================================================*/
+
+function lobix_get_reserved_quantity(
+    $primary_product_id,
+    $owned_products,
+    $var_id,
+    $day_code,
+    $hour,
+    $exclude_id = ''
+) {
+
+    $var_id   = absint( $var_id );
+    $day_code = sanitize_text_field( $day_code );
+    $hour     = sprintf( '%02d', intval( $hour ) );
+
+    $reserved = 0;
+
+
+    /*----------------------------------------------------------
+      1. رزروهای دستی
+    ----------------------------------------------------------*/
+
+    $saved_manuals = get_option(
+        'lobix_manual_bookings_' . $primary_product_id,
+        []
+    );
+
+    if ( is_array( $saved_manuals ) ) {
+
+        foreach ( $saved_manuals as $mb ) {
+
+            if ( ! is_array( $mb ) ) {
+                continue;
+            }
+
+            $mb_var_id = isset( $mb['var_id'] )
+                ? absint( $mb['var_id'] )
+                : 0;
+
+            $mb_day = isset( $mb['day_code'] )
+                ? sanitize_text_field( $mb['day_code'] )
+                : '';
+
+            $mb_hour = isset( $mb['hour'] )
+                ? sprintf( '%02d', intval( $mb['hour'] ) )
+                : '';
+
+            $mb_id = isset( $mb['id'] )
+                ? (string) $mb['id']
+                : '';
+
+            if (
+                $exclude_id !== '' &&
+                $mb_id === (string) $exclude_id
+            ) {
+                continue;
+            }
+
+            if (
+                $mb_var_id === $var_id &&
+                $mb_day === $day_code &&
+                $mb_hour === $hour
+            ) {
+
+                /*
+                 هر رکورد دستی نماینده یک سیستم است.
+                بنابراین هر رکورد = یک ظرفیت مصرف‌شده.
+                */
+                $reserved++;
+            }
+        }
+    }
+
+
+    /*----------------------------------------------------------
+      2. رزروهای سایت
+    ----------------------------------------------------------*/
+
+    $orders = wc_get_orders([
+        'limit'   => -1,
+        'status'  => [
+            'processing',
+            'completed',
+            'on-hold'
+        ],
+        'orderby' => 'date',
+        'order'   => 'ASC'
+    ]);
+
+    foreach ( $orders as $order ) {
+
+        if ( ! $order instanceof WC_Order ) {
+            continue;
+        }
+
+        foreach ( $order->get_items() as $item ) {
+
+            if (
+                ! in_array(
+                    $item->get_product_id(),
+                    $owned_products,
+                    true
+                )
+            ) {
+                continue;
+            }
+
+            $item_var_id = $item->get_variation_id()
+                ? $item->get_variation_id()
+                : 0;
+
+            if ( absint( $item_var_id ) !== $var_id ) {
+                continue;
+            }
+
+            $booking_hour = lobix_get_order_booking_start_hour( $item );
+
+            if ( $booking_hour === null ) {
+                continue;
+            }
+
+            /*
+             ابتدا روز را از اطلاعات رزرو پیدا می‌کنیم.
+             اگر در Meta روز وجود نداشت، به تاریخ ثبت سفارش
+             برمی‌گردیم.
+            */
+            $booking_day = null;
+
+            foreach ( $item->get_formatted_meta_data( '' ) as $meta ) {
+
+                $key = urldecode(
+                    wp_strip_all_tags( $meta->display_key )
+                );
+
+                $value = urldecode(
+                    wp_strip_all_tags( $meta->display_value )
+                );
+
+                if (
+                    stripos( $key, 'روز' ) !== false ||
+                    stripos( $key, 'day' ) !== false ||
+                    stripos( $key, 'تاریخ' ) !== false ||
+                    stripos( $key, 'date' ) !== false
+                ) {
+
+                    $day_map = [
+                        'شنبه'      => 'Sat',
+                        'یکشنبه'    => 'Sun',
+                        'دوشنبه'    => 'Mon',
+                        'سه‌شنبه'   => 'Tue',
+                        'سه شنبه'   => 'Tue',
+                        'چهارشنبه'  => 'Wed',
+                        'پنجشنبه'   => 'Thu',
+                        'پنج‌شنبه'  => 'Thu',
+                        'جمعه'      => 'Fri'
+                    ];
+
+                    foreach ( $day_map as $fa => $en ) {
+
+                        if ( mb_stripos( $value, $fa ) !== false ) {
+                            $booking_day = $en;
+                            break;
+                        }
+                    }
+
+                    if ( ! $booking_day ) {
+
+                        foreach (
+                            [
+                                'Sat',
+                                'Sun',
+                                'Mon',
+                                'Tue',
+                                'Wed',
+                                'Thu',
+                                'Fri'
+                            ] as $en_day
+                        ) {
+
+                            if (
+                                stripos(
+                                    $value,
+                                    $en_day
+                                ) !== false
+                            ) {
+                                $booking_day = $en_day;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ( ! $booking_day ) {
+
+                $created = $order->get_date_created();
+
+                if ( $created ) {
+                    $booking_day = $created->format( 'D' );
+                }
+            }
+
+            if (
+                $booking_day === $day_code &&
+                $booking_hour === $hour
+            ) {
+
+                /*
+                 اگر Quantity ووکامرس بیشتر از یک باشد،
+                 همه آنها ظرفیت مصرف می‌کنند.
+                */
+                $quantity = max(
+                    1,
+                    absint( $item->get_quantity() )
+                );
+
+                $reserved += $quantity;
+            }
+        }
+    }
+
+    return $reserved;
+}
+
+
+/*==============================================================
+  HELPER: ساخت لیست سیستم‌های یک رزرو دستی
+
+  این تابع رزروهای قدیمی و جدید را همزمان می‌خواند.
+==============================================================*/
+
+function lobix_get_manual_booking_groups(
+    $saved_manuals,
+    $booking_id
+) {
+
+    $groups = [];
+
+    if ( ! is_array( $saved_manuals ) ) {
+        return $groups;
+    }
+
+    foreach ( $saved_manuals as $mb ) {
+
+        if ( ! is_array( $mb ) ) {
+            continue;
+        }
+
+        if (
+            ! isset( $mb['id'] ) ||
+            (string) $mb['id'] !== (string) $booking_id
+        ) {
+            continue;
+        }
+
+        $var_id = isset( $mb['var_id'] )
+            ? absint( $mb['var_id'] )
+            : 0;
+
+        if ( ! isset( $groups[ $var_id ] ) ) {
+            $groups[ $var_id ] = [
+                'var_id'   => $var_id,
+                'quantity' => 0
+            ];
+        }
+
+        $groups[ $var_id ]['quantity']++;
+    }
+
+    return array_values( $groups );
+}
+
+
+/*==============================================================
+  SHORTCODE
+==============================================================*/
+
+function lobix_gamenet_dashboard_shortcode() {
+
+    if ( ! is_user_logged_in() ) {
+
+        return '
+        <div class="lbx-dashboard-message">
+            برای مشاهده داشبورد ابتدا وارد حساب کاربری شوید.
+        </div>';
+    }
+
+
+    $current_user_id = get_current_user_id();
+
+
+    /*==========================================================
+      دریافت محصولات گیم‌نت
+    ==========================================================*/
+
+    if (
+        function_exists( 'lobix_is_main_admin' ) &&
+        lobix_is_main_admin()
+    ) {
+
+        $owned_products = get_posts([
+            'post_type'      => 'product',
+            'posts_per_page' => -1,
+            'fields'         => 'ids'
+        ]);
+
+    } else {
+
+        $owned_products = get_posts([
+            'post_type'      => 'product',
+            'posts_per_page' => -1,
+            'fields'         => 'ids',
+            'meta_query'     => [
+                [
+                    'key'     => '_lobix_gamenet_owner_user_id',
+                    'value'   => $current_user_id,
+                    'compare' => '='
+                ]
+            ]
+        ]);
+    }
+
+
+    if ( empty( $owned_products ) ) {
+
+        return '
+        <div class="lbx-dashboard-message">
+            هیچ گیم‌نتی به حساب شما متصل نشده است.
+        </div>';
+    }
+
+
+    $primary_product_id = absint( $owned_products[0] );
+    $primary_product    = wc_get_product( $primary_product_id );
+
+
+    if ( ! $primary_product ) {
+
+        return '
+        <div class="lbx-dashboard-message">
+            محصول گیم‌نت پیدا نشد.
+        </div>';
+    }
+
+
+    /*==========================================================
+      دریافت Variation ها
+    ==========================================================*/
+
+    $variations_data = [];
+
+
+    if ( $primary_product->is_type( 'variable' ) ) {
+
+        $variation_ids = $primary_product->get_children();
+
+        foreach ( $variation_ids as $var_id ) {
+
+            $var_obj = wc_get_product( $var_id );
+
+            if ( ! $var_obj ) {
+                continue;
+            }
+
+            $formatted_attributes =
+                wc_get_formatted_variation(
+                    $var_obj,
+                    true,
+                    false,
+                    false
+                );
+
+            $var_title =
+                ! empty( $formatted_attributes )
+                ? $formatted_attributes
+                : $var_obj->get_name();
+
+            $capacity = get_post_meta(
+                $var_id,
+                '_gamenet_var_capacity',
+                true
+            );
+
+            $description = get_post_meta(
+                $var_id,
+                '_gamenet_var_description',
+                true
+            );
+
+            $variations_data[ $var_id ] = [
+                'id'            => $var_id,
+                'title'         => $var_title,
+                'regular_price' => get_post_meta(
+                    $var_id,
+                    '_regular_price',
+                    true
+                ),
+                'sale_price'    => get_post_meta(
+                    $var_id,
+                    '_sale_price',
+                    true
+                ),
+                'capacity'      => (
+                    $capacity !== ''
+                    ? max( 1, intval( $capacity ) )
+                    : 1
+                ),
+                'description'   => $description ?: ''
+            ];
+        }
+
+    } else {
+
+        $capacity = get_post_meta(
+            $primary_product_id,
+            '_gamenet_var_capacity',
+            true
+        );
+
+        $description = get_post_meta(
+            $primary_product_id,
+            '_gamenet_var_description',
+            true
+        );
+
+        $variations_data[0] = [
+            'id'            => 0,
+            'title'         => $primary_product->get_name(),
+            'regular_price' => $primary_product->get_regular_price(),
+            'sale_price'    => $primary_product->get_sale_price(),
+            'capacity'      => (
+                $capacity !== ''
+                ? max( 1, intval( $capacity ) )
+                : 1
+            ),
+            'description'   => $description ?: ''
+        ];
+    }
+
+
+    /*==========================================================
+      CSV EXPORT
+    ==========================================================*/
+
+    if (
+        isset( $_GET['export_gamenet_csv'] ) &&
+        $_GET['export_gamenet_csv'] === '1'
+    ) {
+
+        while ( ob_get_level() ) {
+            ob_end_clean();
+        }
+
+        header( 'Pragma: no-cache' );
+        header( 'Expires: 0' );
+        header(
+            'Cache-Control: no-cache, no-store, must-revalidate'
+        );
+        header(
+            'Content-Type: text/csv; charset=utf-8'
+        );
+        header(
+            'Content-Disposition: attachment; filename=gamenet_report_' .
+            date( 'Y-m-d' ) .
+            '.csv'
+        );
+
+        $output = fopen(
+            'php://output',
+            'w'
+        );
+
+        fputs(
+            $output,
+            "\xEF\xBB\xBF"
+        );
+
+        fputcsv(
+            $output,
+            [
+                'کد رزرو/سفارش',
+                'نام مشتری',
+                'شماره تماس',
+                'نوع سیستم',
+                'تعداد',
+                'نوع رزرو',
+                'مبلغ (تومان)',
+                'تاریخ ثبت'
+            ]
+        );
+
+
+        /*------------------------------------------------------
+          سفارشات سایت
+        ------------------------------------------------------*/
+
+        $export_orders = wc_get_orders([
+            'limit'  => -1,
+            'status' => [
+                'pending',
+                'processing',
+                'completed',
+                'on-hold'
+            ]
+        ]);
+
+
+        foreach ( $export_orders as $e_order ) {
+
+            foreach ( $e_order->get_items() as $e_item ) {
+
+                if (
+                    ! in_array(
+                        $e_item->get_product_id(),
+                        $owned_products,
+                        true
+                    )
+                ) {
+                    continue;
+                }
+
+                $c_name = trim(
+                    $e_order->get_billing_first_name() .
+                    ' ' .
+                    $e_order->get_billing_last_name()
+                );
+
+                if ( empty( $c_name ) ) {
+
+                    $u = $e_order->get_user();
+
+                    $c_name = $u
+                        ? $u->display_name
+                        : 'کاربر آنلاین';
+                }
+
+                $c_phone =
+                    $e_order->get_billing_phone()
+                    ?: 'ثبت نشده';
+
+                $sys_name = $e_item->get_name();
+
+                $created_date =
+                    $e_order->get_date_created()
+                    ? $e_order
+                        ->get_date_created()
+                        ->date( 'Y-m-d H:i:s' )
+                    : '-';
+
+                fputcsv(
+                    $output,
+                    [
+                        '#' . $e_order->get_id(),
+                        $c_name,
+                        $c_phone,
+                        $sys_name,
+                        max(
+                            1,
+                            absint(
+                                $e_item->get_quantity()
+                            )
+                        ),
+                        'آنلاین (سایت)',
+                        floatval(
+                            $e_item->get_total()
+                        ),
+                        $created_date
+                    ]
+                );
+            }
+        }
+
+
+        /*------------------------------------------------------
+          رزروهای دستی
+        ------------------------------------------------------*/
+
+        $saved_manuals = get_option(
+            'lobix_manual_bookings_' .
+            $primary_product_id,
+            []
+        );
+
+        $export_grouped = [];
+
+        if ( is_array( $saved_manuals ) ) {
+
+            foreach ( $saved_manuals as $mb ) {
+
+                if ( ! is_array( $mb ) ) {
+                    continue;
+                }
+
+                $id = $mb['id'] ?? uniqid(
+                    'manual_export_'
+                );
+
+                if ( ! isset( $export_grouped[ $id ] ) ) {
+
+                    $export_grouped[ $id ] = [
+                        'customer'  => $mb['customer'] ?? '',
+                        'phone'     => $mb['phone'] ?? '',
+                        'amount'    => $mb['amount'] ?? 0,
+                        'created_at'=> $mb['created_at'] ?? '-',
+                        'systems'   => []
+                    ];
+                }
+
+                $var_id = absint(
+                    $mb['var_id'] ?? 0
+                );
+
+                if (
+                    ! isset(
+                        $export_grouped[ $id ]['systems'][ $var_id ]
+                    )
+                ) {
+                    $export_grouped[ $id ]['systems'][ $var_id ] = 0;
+                }
+
+                $export_grouped[ $id ]['systems'][ $var_id ]++;
+            }
+        }
+
+
+        foreach (
+            $export_grouped as $booking_id => $booking
+        ) {
+
+            foreach (
+                $booking['systems'] as $var_id => $quantity
+            ) {
+
+                $v_prod = wc_get_product( $var_id );
+
+                $v_name = $v_prod
+                    ? $v_prod->get_name()
+                    : 'سیستم رزرو شده';
+
+                fputcsv(
+                    $output,
+                    [
+                        $booking_id,
+                        $booking['customer']
+                            ?: 'مشتری تلفنی/حضوری',
+                        $booking['phone']
+                            ?: 'ثبت نشده',
+                        $v_name,
+                        $quantity,
+                        'تلفنی / حضوری',
+                        floatval(
+                            $booking['amount']
+                        ),
+                        $booking['created_at']
+                    ]
+                );
+            }
+        }
+
+        fclose( $output );
+        exit;
+    }
+
+
+    $notice_html = '';
+
+
+    /*==========================================================
+      ذخیره تنظیمات کلی
+    ==========================================================*/
+
+    if (
+        isset( $_POST['lobix_save_dashboard_settings'] ) &&
+        isset( $_POST['lobix_dash_nonce'] ) &&
+        wp_verify_nonce(
+            $_POST['lobix_dash_nonce'],
+            'lobix_dash_save_action'
+        )
+    ) {
+
+        if ( isset( $_POST['gamenet_status'] ) ) {
+
+            update_post_meta(
+                $primary_product_id,
+                '_stock_status',
+                sanitize_text_field(
+                    $_POST['gamenet_status']
+                )
+            );
+        }
+
+
+        if ( isset( $_POST['gamenet_booking_mode'] ) ) {
+
+            update_post_meta(
+                $primary_product_id,
+                '_gamenet_booking_mode',
+                sanitize_text_field(
+                    $_POST['gamenet_booking_mode']
+                )
+            );
+        }
+
+
+        if ( isset( $_POST['gamenet_work_start'] ) ) {
+
+            update_post_meta(
+                $primary_product_id,
+                '_gamenet_work_start',
+                absint(
+                    $_POST['gamenet_work_start']
+                )
+            );
+        }
+
+
+        if ( isset( $_POST['gamenet_work_end'] ) ) {
+
+            update_post_meta(
+                $primary_product_id,
+                '_gamenet_work_end',
+                absint(
+                    $_POST['gamenet_work_end']
+                )
+            );
+        }
+
+
+        if (
+            isset( $_POST['variation_regular_price'] ) &&
+            is_array(
+                $_POST['variation_regular_price']
+            )
+        ) {
+
+            foreach (
+                $_POST['variation_regular_price']
+                as $var_id => $reg_price
+            ) {
+
+                $var_id = absint( $var_id );
+
+                $var_product =
+                    wc_get_product( $var_id );
+
+                $target_id =
+                    (
+                        $var_product &&
+                        $var_product->get_parent_id()
+                        == $primary_product_id
+                    )
+                    ? $var_id
+                    : $primary_product_id;
+
+                $reg_price =
+                    sanitize_text_field(
+                        $reg_price
+                    );
+
+                $sale_price =
+                    isset(
+                        $_POST['variation_sale_price'][ $var_id ]
+                    )
+                    ? sanitize_text_field(
+                        $_POST['variation_sale_price'][ $var_id ]
+                    )
+                    : '';
+
+                $var_cap =
+                    isset(
+                        $_POST['variation_capacity'][ $var_id ]
+                    )
+                    ? max(
+                        1,
+                        absint(
+                            $_POST['variation_capacity'][ $var_id ]
+                        )
+                    )
+                    : 1;
+
+                $var_desc =
+                    isset(
+                        $_POST['variation_description'][ $var_id ]
+                    )
+                    ? sanitize_textarea_field(
+                        $_POST['variation_description'][ $var_id ]
+                    )
+                    : '';
+
+                update_post_meta(
+                    $target_id,
+                    '_regular_price',
+                    $reg_price
+                );
+
+                update_post_meta(
+                    $target_id,
+                    '_sale_price',
+                    $sale_price
+                );
+
+                update_post_meta(
+                    $target_id,
+                    '_gamenet_var_capacity',
+                    $var_cap
+                );
+
+                update_post_meta(
+                    $target_id,
+                    '_gamenet_var_description',
+                    $var_desc
+                );
+
+
+                if (
+                    $sale_price !== '' &&
+                    (float) $sale_price <
+                    (float) $reg_price
+                ) {
+
+                    update_post_meta(
+                        $target_id,
+                        '_price',
+                        $sale_price
+                    );
+
+                } else {
+
+                    update_post_meta(
+                        $target_id,
+                        '_price',
+                        $reg_price
+                    );
+                }
+
+
+                wc_delete_product_transients(
+                    $target_id
+                );
+            }
+        }
+
+
+        wc_delete_product_transients(
+            $primary_product_id
+        );
+
+        $primary_product =
+            wc_get_product(
+                $primary_product_id
+            );
+
+
+        /*------------------------------------------------------
+          Refresh variation data
+        ------------------------------------------------------*/
+
+        foreach (
+            $variations_data as $v_id => &$v_d
+        ) {
+
+            $t_id =
+                ( $v_id > 0 )
+                ? $v_id
+                : $primary_product_id;
+
+            $v_d['regular_price'] =
+                get_post_meta(
+                    $t_id,
+                    '_regular_price',
+                    true
+                );
+
+            $v_d['sale_price'] =
+                get_post_meta(
+                    $t_id,
+                    '_sale_price',
+                    true
+                );
+
+            $v_d['capacity'] =
+                max(
+                    1,
+                    intval(
+                        get_post_meta(
+                            $t_id,
+                            '_gamenet_var_capacity',
+                            true
+                        ) ?: 1
+                    )
+                );
+
+            $v_d['description'] =
+                get_post_meta(
+                    $t_id,
+                    '_gamenet_var_description',
+                    true
+                );
+        }
+
+        unset( $v_d );
+
+
+        $notice_html = '
+        <div class="lobix-dashboard-notice lobix-dashboard-success">
+            ⚙️ تنظیمات، قیمت‌ها، ظرفیت سیستم‌ها و توضیحات با موفقیت بروزرسانی شد.
+        </div>';
+    }
+
+
+    /*==========================================================
+      تنظیمات فعلی
+    ==========================================================*/
+
+    $current_stock_status =
+        get_post_meta(
+            $primary_product_id,
+            '_stock_status',
+            true
+        );
+
+    $current_booking_mode =
+        get_post_meta(
+            $primary_product_id,
+            '_gamenet_booking_mode',
+            true
+        ) ?: 'auto';
+
+    $work_start_hour =
+        get_post_meta(
+            $primary_product_id,
+            '_gamenet_work_start',
+            true
+        );
+
+    $work_end_hour =
+        get_post_meta(
+            $primary_product_id,
+            '_gamenet_work_end',
+            true
+        );
+
+    $work_start_hour =
+        ( $work_start_hour !== '' )
+        ? intval( $work_start_hour )
+        : 8;
+
+    $work_end_hour =
+        ( $work_end_hour !== '' )
+        ? intval( $work_end_hour )
+        : 24;
+
+
+    /*==========================================================
+      هفته
+    ==========================================================*/
+
+    $week_offset =
+        isset( $_GET['week_offset'] )
+        ? intval( $_GET['week_offset'] )
+        : 0;
+
+    $filter_var_id =
+        isset( $_GET['filter_var_id'] )
+        ? intval( $_GET['filter_var_id'] )
+        : -1;
+
+    $now_timestamp =
+        current_time( 'timestamp' );
+
+    $current_day_num =
+        (int) date(
+            'w',
+            $now_timestamp
+        );
+
+    $days_to_saturday =
+        (
+            $current_day_num == 6
+        )
+        ? 0
+        : ( $current_day_num + 1 );
+
+    $saturday_timestamp =
+        strtotime(
+            "-{$days_to_saturday} days +{$week_offset} weeks",
+            $now_timestamp
+        );
+
+
+    $today_code =
+        date(
+            'D',
+            $now_timestamp
+        );
+
+    $tomorrow_code =
+        date(
+            'D',
+            strtotime( '+1 day' )
+        );
+
+    $day_after_code =
+        date(
+            'D',
+            strtotime( '+2 days' )
+        );
+
+
+    $highlighted_days = [
+        $today_code,
+        $tomorrow_code,
+        $day_after_code
+    ];
+
+
+    $week_days = [];
+
+    $day_keys_map = [
+        'Sat' => 'شنبه',
+        'Sun' => 'یکشنبه',
+        'Mon' => 'دوشنبه',
+        'Tue' => 'سه‌شنبه',
+        'Wed' => 'چهارشنبه',
+        'Thu' => 'پنجشنبه',
+        'Fri' => 'جمعه'
+    ];
+
+
+    for ( $i = 0; $i < 7; $i++ ) {
+
+        $day_time =
+            strtotime(
+                "+{$i} days",
+                $saturday_timestamp
+            );
+
+        $day_code =
+            date(
+                'D',
+                $day_time
+            );
+
+        $formatted_date =
+            date(
+                'Y-m-d',
+                $day_time
+            );
+
+        $persian_date =
+            function_exists( 'jdate' )
+            ? jdate(
+                'Y/m/d',
+                $day_time
+            )
+            : date_i18n(
+                'Y/m/d',
+                $day_time
+            );
+
+        $week_days[ $day_code ] = [
+            'name' =>
+                $day_keys_map[ $day_code ],
+
+            'date' =>
+                $persian_date,
+
+            'full_date' =>
+                $formatted_date,
+
+            'is_highlight' =>
+                (
+                    $week_offset === 0 &&
+                    in_array(
+                        $day_code,
+                        $highlighted_days,
+                        true
+                    )
+                ),
+
+            'is_today' =>
+                (
+                    $week_offset === 0 &&
+                    $day_code === $today_code
+                )
+        ];
+    }
+
+
+    /*==========================================================
+      رزرو دستی - ثبت جدید / ویرایش
+    ==========================================================*/
+
+    if (
+        (
+            isset(
+                $_POST['lobix_add_manual_booking']
+            )
+            ||
+            isset(
+                $_POST['lobix_edit_manual_booking']
+            )
+        )
+        &&
+        isset( $_POST['lobix_manual_nonce'] )
+        &&
+        wp_verify_nonce(
+            $_POST['lobix_manual_nonce'],
+            'lobix_manual_booking_action'
+        )
+    ) {
+
+        $is_edit =
+            isset(
+                $_POST['lobix_edit_manual_booking']
+            );
+
+
+        $edit_id =
+            isset(
+                $_POST['edit_booking_id']
+            )
+            ? sanitize_text_field(
+                $_POST['edit_booking_id']
+            )
+            : '';
+
+
+        $m_day_code =
+            isset(
+                $_POST['manual_day_code']
+            )
+            ? sanitize_text_field(
+                $_POST['manual_day_code']
+            )
+            : '';
+
+
+        $m_start_h =
+            isset(
+                $_POST['manual_start_hour']
+            )
+            ? absint(
+                $_POST['manual_start_hour']
+            )
+            : 0;
+
+
+        $m_end_h =
+            isset(
+                $_POST['manual_end_hour']
+            )
+            ? absint(
+                $_POST['manual_end_hour']
+            )
+            : 0;
+
+
+        $m_customer =
+            isset(
+                $_POST['manual_customer_name']
+            )
+            ? sanitize_text_field(
+                $_POST['manual_customer_name']
+            )
+            : '';
+
+
+        $m_phone =
+            isset(
+                $_POST['manual_customer_phone']
+            )
+            ? sanitize_text_field(
+                $_POST['manual_customer_phone']
+            )
+            : '';
+
+
+        $m_amount =
+            isset(
+                $_POST['manual_amount']
+            )
+            ? sanitize_text_field(
+                $_POST['manual_amount']
+            )
+            : '';
+
+
+        $m_note =
+            isset(
+                $_POST['manual_note']
+            )
+            ? sanitize_textarea_field(
+                $_POST['manual_note']
+            )
+            : '';
+
+
+        /*
+         * سیستم‌ها به شکل زیر ارسال می‌شوند:
+         *
+         * manual_systems[var_id][quantity]
+         *
+         * مثال:
+         *
+         * manual_systems[123][quantity] = 3
+         * manual_systems[456][quantity] = 2
+         *
+         * اما برای انعطاف بیشتر، هم ساختار آرایه‌ای
+         * و هم rows پشتیبانی می‌شود.
+         */
+
+        $requested_systems = [];
+
+
+        /*------------------------------------------------------
+          ساختار اصلی جدید
+        ------------------------------------------------------*/
+
+        if (
+            isset(
+                $_POST['manual_systems']
+            ) &&
+            is_array(
+                $_POST['manual_systems']
+            )
+        ) {
+
+            foreach (
+                $_POST['manual_systems'] as $var_id => $data
+            ) {
+
+                $var_id = absint( $var_id );
+
+                if ( ! $var_id && $var_id !== 0 ) {
+                    continue;
+                }
+
+                $quantity = 0;
+
+                if ( is_array( $data ) ) {
+
+                    $quantity =
+                        isset( $data['quantity'] )
+                        ? absint(
+                            $data['quantity']
+                        )
+                        : 0;
+
+                } else {
+
+                    $quantity =
+                        absint( $data );
+                }
+
+
+                if ( $quantity > 0 ) {
+
+                    $requested_systems[ $var_id ] =
+                        $quantity;
+                }
+            }
+        }
+
+
+        /*------------------------------------------------------
+          ساختار rows برای حالت چندردیفی
+        ------------------------------------------------------*/
+
+        if (
+            empty( $requested_systems ) &&
+            isset(
+                $_POST['manual_system_rows']
+            ) &&
+            is_array(
+                $_POST['manual_system_rows']
+            )
+        ) {
+
+            foreach (
+                $_POST['manual_system_rows']
+                as $row
+            ) {
+
+                if ( ! is_array( $row ) ) {
+                    continue;
+                }
+
+                $var_id =
+                    isset( $row['var_id'] )
+                    ? absint(
+                        $row['var_id']
+                    )
+                    : 0;
+
+                $quantity =
+                    isset( $row['quantity'] )
+                    ? absint(
+                        $row['quantity']
+                    )
+                    : 0;
+
+                if (
+                    $quantity > 0 &&
+                    isset(
+                        $variations_data[ $var_id ]
+                    )
+                ) {
+
+                    if (
+                        ! isset(
+                            $requested_systems[ $var_id ]
+                        )
+                    ) {
+                        $requested_systems[ $var_id ] = 0;
+                    }
+
+                    $requested_systems[ $var_id ] +=
+                        $quantity;
+                }
+            }
+        }
+
+
+        /*------------------------------------------------------
+          اعتبارسنجی پایه
+        ------------------------------------------------------*/
+
+        $validation_error = '';
+
+
+        if (
+            ! isset(
+                $week_days[ $m_day_code ]
+            )
+        ) {
+
+            $validation_error =
+                'روز انتخاب‌شده معتبر نیست.';
+        }
+
+
+        if (
+            $m_start_h < 0 ||
+            $m_start_h > 23
+        ) {
+
+            $validation_error =
+                'ساعت شروع معتبر نیست.';
+        }
+
+
+        if (
+            $m_end_h < 1 ||
+            $m_end_h > 24
+        ) {
+
+            $validation_error =
+                'ساعت پایان معتبر نیست.';
+        }
+
+
+        if (
+            $m_end_h <= $m_start_h
+        ) {
+
+            $validation_error =
+                'ساعت پایان باید بعد از ساعت شروع باشد.';
+        }
+
+
+        if (
+            empty( $requested_systems )
+        ) {
+
+            $validation_error =
+                'حداقل یک سیستم و تعداد آن باید انتخاب شود.';
+        }
+
+
+        /*
+         * جلوگیری از رزرو خارج از ساعت کاری
+         */
+        if ( ! $validation_error ) {
+
+            if (
+                $m_start_h < $work_start_hour ||
+                $m_end_h > $work_end_hour
+            ) {
+
+                $validation_error =
+                    'رزرو باید داخل ساعت کاری گیم‌نت باشد. ' .
+                    'ساعت کاری: ' .
+                    sprintf(
+                        '%02d:00',
+                        $work_start_hour
+                    ) .
+                    ' تا ' .
+                    sprintf(
+                        '%02d:00',
+                        $work_end_hour
+                    );
+            }
+        }
+
+
+        /*------------------------------------------------------
+          اعتبارسنجی سیستم‌ها و ظرفیت هرکدام
+        ------------------------------------------------------*/
+
+        if ( ! $validation_error ) {
+
+            foreach (
+                $requested_systems as $var_id => $quantity
+            ) {
+
+                if (
+                    ! isset(
+                        $variations_data[ $var_id ]
+                    )
+                ) {
+
+                    $validation_error =
+                        'یکی از سیستم‌های انتخاب‌شده معتبر نیست.';
+
+                    break;
+                }
+
+                $capacity =
+                    lobix_get_variation_capacity(
+                        $var_id,
+                        $variations_data
+                    );
+
+                if ( $quantity > $capacity ) {
+
+                    $validation_error =
+                        'تعداد انتخاب‌شده برای «' .
+                        $variations_data[ $var_id ]['title'] .
+                        '» بیشتر از ظرفیت آن است. ' .
+                        'ظرفیت این سیستم: ' .
+                        $capacity .
+                        ' سیستم.';
+
+                    break;
+                }
+            }
+        }
+
+
+        /*------------------------------------------------------
+          بررسی ظرفیت واقعی برای تمام ساعت‌ها
+        ------------------------------------------------------*/
+
+        if ( ! $validation_error ) {
+
+            for (
+                $hour = $m_start_h;
+                $hour < $m_end_h;
+                $hour++
+            ) {
+
+                $hour_key =
+                    sprintf(
+                        '%02d',
+                        $hour
+                    );
+
+
+                foreach (
+                    $requested_systems as $var_id => $quantity
+                ) {
+
+                    $capacity =
+                        lobix_get_variation_capacity(
+                            $var_id,
+                            $variations_data
+                        );
+
+
+                    $already_reserved =
+                        lobix_get_reserved_quantity(
+                            $primary_product_id,
+                            $owned_products,
+                            $var_id,
+                            $m_day_code,
+                            $hour_key,
+                            $is_edit
+                            ? $edit_id
+                            : ''
+                        );
+
+
+                    $available =
+                        max(
+                            0,
+                            $capacity -
+                            $already_reserved
+                        );
+
+
+                    if (
+                        $quantity > $available
+                    ) {
+
+                        $validation_error =
+                            'ظرفیت «' .
+                            $variations_data[ $var_id ]['title'] .
+                            '» در ' .
+                            $week_days[ $m_day_code ]['name'] .
+                            ' ساعت ' .
+                            $hour_key .
+                            ':00 کافی نیست. ' .
+                            'ظرفیت کل: ' .
+                            $capacity .
+                            ' | رزرو شده: ' .
+                            $already_reserved .
+                            ' | باقی‌مانده: ' .
+                            $available .
+                            ' | درخواست شما: ' .
+                            $quantity;
+
+                        break 2;
+                    }
+                }
+            }
+        }
+
+
+        /*------------------------------------------------------
+          اگر خطایی نبود، ذخیره انجام شود
+        ------------------------------------------------------*/
+
+        if ( $validation_error ) {
+
+            $notice_html =
+                '<div class="lobix-dashboard-notice lobix-dashboard-danger">⚠️ ' .
+                esc_html(
+                    $validation_error
+                ) .
+                '</div>';
+
+        } else {
+
+            $manual_bookings =
+                get_option(
+                    'lobix_manual_bookings_' .
+                    $primary_product_id,
+                    []
+                );
+
+            if (
+                ! is_array(
+                    $manual_bookings
+                )
+            ) {
+                $manual_bookings = [];
+            }
+
+
+            /*
+             * در حالت ویرایش:
+             * تمام رکوردهای رزرو قبلی حذف می‌شوند
+             * و نسخه جدید جایگزین می‌شود.
+             */
+
+            if ( $is_edit && $edit_id !== '' ) {
+
+                $manual_bookings =
+                    array_values(
+                        array_filter(
+                            $manual_bookings,
+                            function( $mb ) use (
+                                $edit_id
+                            ) {
+
+                                return ! isset(
+                                    $mb['id']
+                                )
+                                ||
+                                (string) $mb['id']
+                                !==
+                                (string) $edit_id;
+                            }
+                        )
+                    );
+
+                $booking_id = $edit_id;
+
+            } else {
+
+                $booking_id =
+                    'manual_' .
+                    wp_generate_uuid4();
+            }
+
+
+            $created_at =
+                current_time(
+                    'mysql'
+                );
+
+
+            /*
+             * برای هر نوع سیستم:
+             *
+             * quantity = تعداد دستگاه
+             *
+             * برای هر ساعت:
+             * به تعداد دستگاه‌ها رکورد می‌سازیم.
+             *
+             * بنابراین سیستم ظرفیت 7 می‌تواند
+             * حداکثر 7 رکورد همزمان داشته باشد.
+             */
+
+            foreach (
+                $requested_systems as $var_id => $quantity
+            ) {
+
+                for (
+                    $hour = $m_start_h;
+                    $hour < $m_end_h;
+                    $hour++
+                ) {
+
+                    $hour_key =
+                        sprintf(
+                            '%02d',
+                            $hour
+                        );
+
+
+                    for (
+                        $unit = 0;
+                        $unit < $quantity;
+                        $unit++
+                    ) {
+
+                        $manual_bookings[] = [
+                            'id' =>
+                                $booking_id,
+
+                            'var_id' =>
+                                absint(
+                                    $var_id
+                                ),
+
+                            'day_code' =>
+                                $m_day_code,
+
+                            'hour' =>
+                                $hour_key,
+
+                            'customer' =>
+                                $m_customer
+                                ?: 'مشتری تلفنی/حضوری',
+
+                            'phone' =>
+                                $m_phone,
+
+                            'amount' =>
+                                $m_amount ?: '0',
+
+                            'note' =>
+                                $m_note,
+
+                            'created_at' =>
+                                $created_at,
+
+                            'type' =>
+                                'manual'
+                        ];
+                    }
+                }
+            }
+
+
+            update_option(
+                'lobix_manual_bookings_' .
+                $primary_product_id,
+                array_values(
+                    $manual_bookings
+                )
+            );
+
+
+            if ( $is_edit ) {
+
+                $notice_html =
+                    '<div class="lobix-dashboard-notice lobix-dashboard-success">
+                        ✏️ رزرو دستی چندسیستمی با موفقیت ویرایش شد.
+                    </div>';
+
+            } else {
+
+                $notice_html =
+                    '<div class="lobix-dashboard-notice lobix-dashboard-success">
+                        ✅ رزرو تلفنی / حضوری با موفقیت ثبت شد.
+                    </div>';
+            }
+        }
+    }
+
+
+    /*==========================================================
+      حذف رزرو دستی
+    ==========================================================*/
+
+    if (
+        isset(
+            $_POST['lobix_delete_manual_booking']
+        )
+        &&
+        isset(
+            $_POST['lobix_manual_nonce']
+        )
+        &&
+        wp_verify_nonce(
+            $_POST['lobix_manual_nonce'],
+            'lobix_manual_booking_action'
+        )
+    ) {
+
+        $delete_id =
+            isset(
+                $_POST['delete_booking_id']
+            )
+            ? sanitize_text_field(
+                $_POST['delete_booking_id']
+            )
+            : '';
+
+
+        if ( $delete_id !== '' ) {
+
+            $manual_bookings =
+                get_option(
+                    'lobix_manual_bookings_' .
+                    $primary_product_id,
+                    []
+                );
+
+            if (
+                ! is_array(
+                    $manual_bookings
+                )
+            ) {
+                $manual_bookings = [];
+            }
+
+
+            $manual_bookings =
+                array_values(
+                    array_filter(
+                        $manual_bookings,
+                        function( $mb ) use (
+                            $delete_id
+                        ) {
+
+                            return ! isset(
+                                $mb['id']
+                            )
+                            ||
+                            (string) $mb['id']
+                            !==
+                            (string) $delete_id;
+                        }
+                    )
+                );
+
+
+            update_option(
+                'lobix_manual_bookings_' .
+                $primary_product_id,
+                $manual_bookings
+            );
+
+
+            $notice_html =
+                '<div class="lobix-dashboard-notice lobix-dashboard-success">
+                    🗑️ کل رزرو دستی با موفقیت حذف شد.
+                </div>';
+        }
+    }
+
+
+    /*==========================================================
+      دریافت مجدد تنظیمات برای ادامه صفحه
+    ==========================================================*/
+
+    $current_stock_status =
+        get_post_meta(
+            $primary_product_id,
+            '_stock_status',
+            true
+        );
+
+    $current_booking_mode =
+        get_post_meta(
+            $primary_product_id,
+            '_gamenet_booking_mode',
+            true
+        ) ?: 'auto';
+
+
+    /*==========================================================
+      ماتریس برنامه
+    ==========================================================*/
+
+    $schedule_matrix = [];
+    $customers_list  = [];
+
+
+    $orders = wc_get_orders([
+        'limit'  => -1,
+        'status' => [
+            'pending',
+            'processing',
+            'completed',
+            'on-hold',
+            'cancelled',
+            'failed'
+        ]
+    ]);
+
+
+    $total_earnings   = 0;
+    $site_earnings    = 0;
+    $manual_earnings  = 0;
+    $orders_count     = 0;
+    $monthly_earnings = 0;
+    $monthly_count    = 0;
+
+
+    $current_month =
+        current_time( 'm' );
+
+    $current_year =
+        current_time( 'Y' );
+
+
+    /*==========================================================
+      سفارش‌های سایت
+    ==========================================================*/
+
+    foreach ( $orders as $order ) {
+
+        foreach ( $order->get_items() as $item ) {
+
+            $product_id =
+                $item->get_product_id();
+
+
+            if (
+                ! in_array(
+                    $product_id,
+                    $owned_products,
+                    true
+                )
+            ) {
+                continue;
+            }
+
+
+            $orders_count++;
+
+
+            $line_total =
+                floatval(
+                    $item->get_total()
+                );
+
+            $order_status =
+                $order->get_status();
+
+
+            if (
+                in_array(
+                    $order_status,
+                    [
+                        'processing',
+                        'completed'
+                    ],
+                    true
+                )
+            ) {
+
+                $total_earnings +=
+                    $line_total;
+
+                $site_earnings +=
+                    $line_total;
+
+
+                $created =
+                    $order->get_date_created();
+
+
+                if (
+                    $created &&
+                    $created->format( 'm' )
+                    ===
+                    $current_month &&
+                    $created->format( 'Y' )
+                    ===
+                    $current_year
+                ) {
+
+                    $monthly_earnings +=
+                        $line_total;
+
+                    $monthly_count++;
+                }
+            }
+
+
+            $customer_name =
+                trim(
+                    $order->get_billing_first_name() .
+                    ' ' .
+                    $order->get_billing_last_name()
+                );
+
+
+            if (
+                empty(
+                    $customer_name
+                )
+            ) {
+
+                $customer =
+                    $order->get_user();
+
+                $customer_name =
+                    $customer
+                    ? $customer->display_name
+                    : 'کاربر مهمان';
+            }
+
+
+            $customer_phone =
+                $order->get_billing_phone()
+                ?: 'ثبت نشده';
+
+
+            if (
+                ! isset(
+                    $customers_list[
+                        $customer_phone
+                    ]
+                )
+            ) {
+
+                $customers_list[
+                    $customer_phone
+                ] = [
+                    'name' =>
+                        $customer_name,
+
+                    'phone' =>
+                        $customer_phone,
+
+                    'total_spent' =>
+                        0,
+
+                    'booking_count' =>
+                        0,
+
+                    'type' =>
+                        'سایت'
+                ];
+            }
+
+
+            if (
+                in_array(
+                    $order_status,
+                    [
+                        'processing',
+                        'completed'
+                    ],
+                    true
+                )
+            ) {
+
+                $customers_list[
+                    $customer_phone
+                ]['total_spent'] +=
+                    $line_total;
+            }
+
+
+            $customers_list[
+                $customer_phone
+            ]['booking_count']++;
+
+
+            $formatted_meta = [];
+
+            $booking_start_hour =
+                lobix_get_order_booking_start_hour(
+                    $item
+                );
+
+
+            foreach (
+                $item->get_formatted_meta_data( '' )
+                as $meta
+            ) {
+
+                $key =
+                    urldecode(
+                        wp_strip_all_tags(
+                            $meta->display_key
+                        )
+                    );
+
+                $value =
+                    urldecode(
+                        wp_strip_all_tags(
+                            $meta->display_value
+                        )
+                    );
+
+                $formatted_meta[] =
+                    $key .
+                    ': ' .
+                    $value;
+            }
+
+
+            $variation_details =
+                implode(
+                    ' | ',
+                    $formatted_meta
+                );
+
+
+            $status_translated =
+                lobix_translate_order_status(
+                    $order_status
+                );
+
+
+            $var_id =
+                $item->get_variation_id()
+                ?: 0;
+
+
+            $order_date =
+                $order->get_date_created();
+
+
+            if ( ! $order_date ) {
+                continue;
+            }
+
+
+            $day_code =
+                $order_date->format( 'D' );
+
+
+            if (
+                ! $booking_start_hour
+            ) {
+
+                $booking_start_hour =
+                    $order_date->format( 'H' );
+            }
+
+
+            $schedule_matrix[
+                $var_id
+            ][
+                $day_code
+            ][
+                $booking_start_hour
+            ][] = [
+                'type' =>
+                    'site',
+
+                'customer' =>
+                    $customer_name,
+
+                'product' =>
+                    $item->get_name(),
+
+                'variation' =>
+                    $variation_details,
+
+                'amount' =>
+                    $line_total,
+
+                'status' =>
+                    $status_translated,
+
+                'status_slug' =>
+                    $order_status,
+
+                'order_id' =>
+                    $order->get_id(),
+
+                'quantity' =>
+                    max(
+                        1,
+                        absint(
+                            $item->get_quantity()
+                        )
+                    )
+            ];
+        }
+    }
+
+
+    /*==========================================================
+      رزروهای دستی
+    ==========================================================*/
+
+    $saved_manuals =
+        get_option(
+            'lobix_manual_bookings_' .
+            $primary_product_id,
+            []
+        );
+
+
+    /*
+     * اطلاعات کامل رزروهای دستی برای JS
+     * تا هنگام ویرایش همه سیستم‌ها برگردند.
+     */
+
+    $manual_booking_js_data = [];
+
+
+    /*
+     * برای نمایش جدول:
+     * رکوردهای مربوط به یک id / var / day / hour
+     * را با هم یکی می‌کنیم.
+     */
+
+    $manual_display_groups = [];
+
+
+    if (
+        is_array(
+            $saved_manuals
+        )
+    ) {
+
+        foreach (
+            $saved_manuals as $mb
+        ) {
+
+            if ( ! is_array( $mb ) ) {
+                continue;
+            }
+
+
+            $mb_id =
+                isset( $mb['id'] )
+                ? (string) $mb['id']
+                : '';
+
+
+            $mb_var_id =
+                isset( $mb['var_id'] )
+                ? absint(
+                    $mb['var_id']
+                )
+                : 0;
+
+
+            $mb_day =
+                isset( $mb['day_code'] )
+                ? sanitize_text_field(
+                    $mb['day_code']
+                )
+                : '';
+
+
+            $mb_hour =
+                isset( $mb['hour'] )
+                ? sprintf(
+                    '%02d',
+                    intval(
+                        $mb['hour']
+                    )
+                )
+                : '';
+
+
+            if (
+                $mb_id === '' ||
+                $mb_day === '' ||
+                $mb_hour === ''
+            ) {
+                continue;
+            }
+
+
+            /*--------------------------------------------------
+              ساخت اطلاعات ویرایش
+            --------------------------------------------------*/
+
+            if (
+                ! isset(
+                    $manual_booking_js_data[
+                        $mb_id
+                    ]
+                )
+            ) {
+
+                $manual_booking_js_data[
+                    $mb_id
+                ] = [
+                    'id' =>
+                        $mb_id,
+
+                    'customer' =>
+                        $mb['customer']
+                        ?? '',
+
+                    'phone' =>
+                        $mb['phone']
+                        ?? '',
+
+                    'amount' =>
+                        $mb['amount']
+                        ?? '',
+
+                    'note' =>
+                        $mb['note']
+                        ?? '',
+
+                    'day_code' =>
+                        $mb_day,
+
+                    'start_hour' =>
+                        intval(
+                            $mb_hour
+                        ),
+
+                    'end_hour' =>
+                        intval(
+                            $mb_hour
+                        ) + 1,
+
+                    'systems' =>
+                        []
+                ];
+
+            } else {
+
+                $manual_booking_js_data[
+                    $mb_id
+                ]['start_hour'] =
+                    min(
+                        $manual_booking_js_data[
+                            $mb_id
+                        ]['start_hour'],
+                        intval(
+                            $mb_hour
+                        )
+                    );
+
+                $manual_booking_js_data[
+                    $mb_id
+                ]['end_hour'] =
+                    max(
+                        $manual_booking_js_data[
+                            $mb_id
+                        ]['end_hour'],
+                        intval(
+                            $mb_hour
+                        ) + 1
+                    );
+            }
+
+
+            if (
+                ! isset(
+                    $manual_booking_js_data[
+                        $mb_id
+                    ]['systems'][
+                        $mb_var_id
+                    ]
+                )
+            ) {
+
+                $manual_booking_js_data[
+                    $mb_id
+                ]['systems'][
+                    $mb_var_id
+                ] = 0;
+            }
+
+
+            /*
+             * برای اینکه تعداد سیستم فقط یک بار
+             * شمرده شود، تعداد را از اولین ساعت
+             * استخراج می‌کنیم.
+             *
+             * اینجا موقتاً شمارش می‌کنیم.
+             */
+            $manual_booking_js_data[
+                $mb_id
+            ]['systems'][
+                $mb_var_id
+            ]++;
+
+
+            /*--------------------------------------------------
+              گروه‌بندی نمایش جدول
+            --------------------------------------------------*/
+
+            $display_key =
+                $mb_id .
+                '|' .
+                $mb_var_id .
+                '|' .
+                $mb_day .
+                '|' .
+                $mb_hour;
+
+
+            if (
+                ! isset(
+                    $manual_display_groups[
+                        $display_key
+                    ]
+                )
+            ) {
+
+                $manual_display_groups[
+                    $display_key
+                ] = [
+                    'id' =>
+                        $mb_id,
+
+                    'var_id' =>
+                        $mb_var_id,
+
+                    'day_code' =>
+                        $mb_day,
+
+                    'hour' =>
+                        $mb_hour,
+
+                    'customer' =>
+                        $mb['customer']
+                        ?? 'مشتری تلفنی/حضوری',
+
+                    'phone' =>
+                        $mb['phone']
+                        ?? '',
+
+                    'note' =>
+                        $mb['note']
+                        ?? '',
+
+                    'amount' =>
+                        floatval(
+                            $mb['amount']
+                            ?? 0
+                        ),
+
+                    'quantity' =>
+                        0
+                ];
+            }
+
+
+            $manual_display_groups[
+                $display_key
+            ]['quantity']++;
+        }
+    }
+
+
+    /*
+     * اصلاح quantity سیستم‌ها برای اطلاعات ویرایش:
+     *
+     * چون هر ساعت یک رکورد جدا دارد، باید
+     * تعداد واقعی سیستم در یک ساعت را بخوانیم.
+     */
+
+    foreach (
+        $manual_booking_js_data as $booking_id => &$booking_data
+    ) {
+
+        foreach (
+            $booking_data['systems'] as $var_id => &$qty
+        ) {
+
+            $qty = 0;
+
+            /*
+             * اولین ساعت رزرو را پیدا می‌کنیم.
+             */
+            $first_hour =
+                $booking_data['start_hour'];
+
+            foreach (
+                $saved_manuals as $mb
+            ) {
+
+                if (
+                    ! is_array( $mb )
+                ) {
+                    continue;
+                }
+
+                if (
+                    (string) (
+                        $mb['id']
+                        ?? ''
+                    )
+                    !==
+                    (string) $booking_id
+                ) {
+                    continue;
+                }
+
+                if (
+                    absint(
+                        $mb['var_id']
+                        ?? 0
+                    )
+                    !==
+                    absint(
+                        $var_id
+                    )
+                ) {
+                    continue;
+                }
+
+                if (
+                    intval(
+                        $mb['hour']
+                        ?? -1
+                    )
+                    ===
+                    intval(
+                        $first_hour
+                    )
+                ) {
+
+                    $qty++;
+                }
+            }
+        }
+
+        unset( $qty );
+    }
+
+    unset( $booking_data );
+
+
+    /*----------------------------------------------------------
+      محاسبه درآمد رزروهای دستی
+    ----------------------------------------------------------*/
+
+    $counted_manual_booking_ids = [];
+
+
+    foreach (
+        $saved_manuals as $mb
+    ) {
+
+        if ( ! is_array( $mb ) ) {
+            continue;
+        }
+
+
+        $m_id =
+            $mb['id'] ?? '';
+
+
+        /*
+         * مبلغ کل رزرو فقط یک بار حساب شود،
+         * نه به تعداد ساعت‌ها و سیستم‌ها.
+         */
+
+        if (
+            $m_id !== '' &&
+            isset(
+                $counted_manual_booking_ids[
+                    $m_id
+                ]
+            )
+        ) {
+            continue;
+        }
+
+
+        if ( $m_id !== '' ) {
+
+            $counted_manual_booking_ids[
+                $m_id
+            ] = true;
+        }
+
+
+        $m_amt =
+            floatval(
+                $mb['amount']
+                ?? 0
+            );
+
+
+        $total_earnings +=
+            $m_amt;
+
+        $manual_earnings +=
+            $m_amt;
+
+        $monthly_earnings +=
+            $m_amt;
+
+
+        $orders_count++;
+        $monthly_count++;
+
+
+        $m_phone_key =
+            $mb['phone']
+            ?: 'تلفنی/حضوری';
+
+
+        if (
+            ! isset(
+                $customers_list[
+                    $m_phone_key
+                ]
+            )
+        ) {
+
+            $customers_list[
+                $m_phone_key
+            ] = [
+                'name' =>
+                    $mb['customer']
+                    ?? 'مشتری تلفنی/حضوری',
+
+                'phone' =>
+                    $m_phone_key,
+
+                'total_spent' =>
+                    0,
+
+                'booking_count' =>
+                    0,
+
+                'type' =>
+                    'تلفنی/حضوری'
+            ];
+        }
+
+
+        $customers_list[
+            $m_phone_key
+        ]['total_spent'] +=
+            $m_amt;
+
+        $customers_list[
+            $m_phone_key
+        ]['booking_count']++;
+    }
+
+
+    /*==========================================================
+      اضافه کردن گروه‌های دستی به Schedule
+    ==========================================================*/
+
+    foreach (
+        $manual_display_groups as $group
+    ) {
+
+        $var_id =
+            $group['var_id'];
+
+        $day_code =
+            $group['day_code'];
+
+        $hour =
+            $group['hour'];
+
+
+        $schedule_matrix[
+            $var_id
+        ][
+            $day_code
+        ][
+            $hour
+        ][] = [
+            'id' =>
+                $group['id'],
+
+            'var_id' =>
+                $var_id,
+
+            'day_code' =>
+                $day_code,
+
+            'hour' =>
+                $hour,
+
+            'type' =>
+                'manual',
+
+            'customer' =>
+                $group['customer'],
+
+            'phone' =>
+                $group['phone'],
+
+            'note' =>
+                $group['note'],
+
+            'variation' =>
+                'ثبت دستی' .
+                (
+                    $group['phone']
+                    ? ' (' .
+                    $group['phone'] .
+                    ')'
+                    : ''
+                ),
+
+            'amount' =>
+                $group['amount'],
+
+            'status' =>
+                'تلفنی / حضوری',
+
+            'status_slug' =>
+                'manual',
+
+            'quantity' =>
+                $group['quantity']
+        ];
+    }
+
+
+    /*==========================================================
+      فیلتر سیستم
+    ==========================================================*/
+
+    $display_variations =
+        $variations_data;
+
+
+    if (
+        $filter_var_id !== -1 &&
+        isset(
+            $variations_data[
+                $filter_var_id
+            ]
+        )
+    ) {
+
+        $display_variations = [
+            $filter_var_id =>
+                $variations_data[
+                    $filter_var_id
+                ]
+        ];
+    }
+
+
+    /*==========================================================
+      HTML
+    ==========================================================*/
+
+    ob_start();
+    ?>
+
+<style>
+
+.lbx-app-wrapper {
+    width:100%;
+    max-width:100%!important;
+    background:#12121a;
+    border-radius:12px;
+    padding:16px;
+    color:#e2e8f0;
+    font-family:inherit;
+    box-shadow:0 10px 25px rgba(0,0,0,.3);
+    box-sizing:border-box;
+}
+
+.lbx-topbar {
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    background:#1a1a26;
+    padding:12px 20px;
+    border-radius:10px;
+    margin-bottom:16px;
+    border:1px solid rgba(255,255,255,.08);
+    flex-wrap:wrap;
+    gap:12px;
+}
+
+.lbx-brand-title {
+    font-size:16px;
+    font-weight:bold;
+    color:#fff;
+    display:flex;
+    align-items:center;
+    gap:8px;
+}
+
+.lbx-brand-title span {
+    background:#3b82f6;
+    color:#fff;
+    font-size:11px;
+    padding:2px 8px;
+    border-radius:4px;
+}
+
+.lbx-nav-actions {
+    display:flex;
+    align-items:center;
+    gap:10px;
+    flex-wrap:wrap;
+}
+
+.lbx-btn {
+    background:#2563eb;
+    color:#fff;
+    border:none;
+    padding:8px 14px;
+    border-radius:6px;
+    cursor:pointer;
+    font-size:12px;
+    font-weight:500;
+    transition:all .2s;
+    text-decoration:none;
+    display:inline-flex;
+    align-items:center;
+    gap:6px;
+}
+
+.lbx-btn:hover {
+    background:#1d4ed8;
+    color:#fff;
+}
+
+.lbx-btn-purple {
+    background:#6366f1;
+}
+
+.lbx-btn-purple:hover {
+    background:#4f46e5;
+}
+
+.lbx-btn-green {
+    background:#10b981;
+}
+
+.lbx-btn-green:hover {
+    background:#059669;
+}
+
+.lbx-btn-danger {
+    background:#ef4444;
+}
+
+.lbx-btn-danger:hover {
+    background:#dc2626;
+}
+
+.lbx-stats-strip {
+    display:grid;
+    grid-template-columns:repeat(auto-fit,minmax(170px,1fr));
+    gap:12px;
+    margin-bottom:16px;
+}
+
+.lbx-stat-box {
+    background:#1a1a26;
+    border:1px solid rgba(255,255,255,.06);
+    padding:10px 14px;
+    border-radius:8px;
+    display:flex;
+    flex-direction:column;
+    justify-content:center;
+}
+
+.lbx-stat-box .lbl {
+    font-size:11px;
+    color:#94a3b8;
+    margin-bottom:4px;
+}
+
+.lbx-stat-box .val {
+    font-size:15px;
+    font-weight:bold;
+    color:#10b981;
+}
+
+.lbx-filter-bar {
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    background:#181824;
+    padding:10px 14px;
+    border-radius:8px;
+    margin-bottom:12px;
+    border:1px solid rgba(255,255,255,.05);
+    flex-wrap:wrap;
+    gap:10px;
+}
+
+.lbx-week-nav {
+    display:flex;
+    align-items:center;
+    gap:8px;
+}
+
+.lbx-week-nav a {
+    background:#252538;
+    color:#e2e8f0;
+    padding:5px 12px;
+    border-radius:5px;
+    font-size:11px;
+    text-decoration:none;
+    border:1px solid rgba(255,255,255,.1);
+}
+
+.lbx-week-nav a:hover {
+    background:#3b3b52;
+    color:#fff;
+}
+
+.lbx-week-nav a.active {
+    background:#3b82f6;
+    color:#fff;
+    border-color:#3b82f6;
+}
+
+.lbx-legend-bar {
+    display:flex;
+    align-items:center;
+    gap:16px;
+    background:#181824;
+    padding:8px 14px;
+    border-radius:8px;
+    margin-bottom:12px;
+    border:1px solid rgba(255,255,255,.05);
+    flex-wrap:wrap;
+    font-size:11px;
+}
+
+.lbx-legend-item {
+    display:flex;
+    align-items:center;
+    gap:6px;
+}
+
+.lbx-legend-color {
+    width:12px;
+    height:12px;
+    border-radius:3px;
+}
+
+.lbx-sheet-container {
+    overflow-x:auto;
+    border-radius:8px;
+    border:1px solid rgba(255,255,255,.1);
+    background:#161622;
+    max-height:calc(100vh - 240px);
+    min-height:520px;
+    overflow-y:auto;
+}
+
+.lbx-sheet-table {
+    width:100%;
+    border-collapse:collapse;
+    min-width:1000px;
+    color:#e0e0e0;
+    font-size:12px;
+}
+
+.lbx-sheet-table th,
+.lbx-sheet-table td {
+    border:1px solid rgba(255,255,255,.07);
+    padding:6px 8px;
+    vertical-align:top;
+}
+
+.lbx-sheet-table th {
+    background:#202030;
+    text-align:center;
+    font-weight:bold;
+    color:#fff;
+    position:sticky;
+    top:0;
+    z-index:10;
+}
+
+.lbx-sheet-table th.highlight-day {
+    background:#2e2a4a!important;
+    color:#a78bfa!important;
+    border-bottom:2px solid #8b5cf6;
+}
+
+.lbx-sheet-table td.highlight-day-cell {
+    background:rgba(139,92,246,.04);
+}
+
+.lbx-sheet-table td.system-cell {
+    background:#1c1c2b;
+    font-weight:bold;
+    width:130px;
+    text-align:center;
+    vertical-align:middle;
+    color:#60a5fa;
+    position:sticky;
+    right:0;
+    z-index:5;
+}
+
+.lbx-sheet-table td.hour-cell {
+    background:#181824;
+    font-weight:bold;
+    width:75px;
+    text-align:center;
+    vertical-align:middle;
+    color:#f59e0b;
+    direction:ltr;
+    font-size:11px;
+}
+
+.lbx-sheet-table tr.empty-row td {
+    padding:2px 4px!important;
+    height:24px;
+}
+
+.lbx-sheet-table tr.off-work-row td {
+    background:rgba(0,0,0,.25)!important;
+    opacity:.5;
+}
+
+.lbx-booking-card {
+    background:rgba(255,255,255,.04);
+    border-right:3px solid #3b82f6;
+    padding:6px 8px;
+    margin-bottom:5px;
+    border-radius:4px;
+    font-size:11px;
+    line-height:1.4;
+    position:relative;
+}
+
+.lbx-booking-card.type-manual {
+    border-right-color:#818cf8!important;
+    background:rgba(99,102,241,.22)!important;
+}
+
+.lbx-booking-card.status-completed,
+.lbx-booking-card.status-processing {
+    border-right-color:#10b981;
+    background:rgba(16,185,129,.12);
+}
+
+.lbx-booking-card.status-pending,
+.lbx-booking-card.status-on-hold {
+    border-right-color:#f59e0b;
+    background:rgba(245,158,11,.12);
+}
+
+.lbx-booking-card.status-cancelled,
+.lbx-booking-card.status-failed {
+    border-right-color:#ef4444;
+    background:rgba(239,68,68,.12);
+    text-decoration:line-through;
+    opacity:.7;
+}
+
+.lbx-card-actions {
+    display:flex;
+    gap:4px;
+    margin-top:4px;
+}
+
+.lbx-card-actions button {
+    padding:2px 5px;
+    font-size:9px;
+    border-radius:3px;
+    border:none;
+    cursor:pointer;
+}
+
+.lbx-status-badge {
+    display:inline-block;
+    padding:1px 5px;
+    border-radius:3px;
+    font-size:9px;
+    font-weight:bold;
+    margin-top:3px;
+}
+
+.status-completed .lbx-status-badge,
+.status-processing .lbx-status-badge {
+    background:#059669;
+    color:#fff;
+}
+
+.status-pending .lbx-status-badge,
+.status-on-hold .lbx-status-badge {
+    background:#d97706;
+    color:#fff;
+}
+
+.status-cancelled .lbx-status-badge,
+.status-failed .lbx-status-badge {
+    background:#dc2626;
+    color:#fff;
+}
+
+.type-manual .lbx-status-badge {
+    background:#4f46e5;
+    color:#fff;
+}
+
+.lobix-settings-panel {
+    background:#1a1a26;
+    border:1px solid rgba(255,255,255,.12);
+    border-radius:10px;
+    padding:16px;
+    margin-bottom:16px;
+}
+
+.lbx-form-input {
+    width:100%;
+    padding:6px 10px;
+    background:#252538;
+    color:#fff;
+    border:1px solid #3b3b52;
+    border-radius:4px;
+    font-size:12px;
+    box-sizing:border-box;
+}
+
+.lobix-dashboard-notice {
+    padding:10px 14px;
+    border-radius:6px;
+    margin-bottom:14px;
+    font-size:12px;
+}
+
+.lobix-dashboard-success {
+    background:rgba(16,185,129,.2);
+    border:1px solid #10b981;
+    color:#34d399;
+}
+
+.lobix-dashboard-danger {
+    background:rgba(239,68,68,.2);
+    border:1px solid #ef4444;
+    color:#fca5a5;
+}
+
+.lbx-customers-table {
+    width:100%;
+    border-collapse:collapse;
+    font-size:12px;
+    margin-top:10px;
+}
+
+.lbx-customers-table th,
+.lbx-customers-table td {
+    border:1px solid rgba(255,255,255,.08);
+    padding:8px 10px;
+    text-align:right;
+}
+
+.lbx-customers-table th {
+    background:#222234;
+    color:#93c5fd;
+}
+
+.lbx-manual-system-row {
+    display:grid;
+    grid-template-columns:minmax(180px,1fr) 110px 42px;
+    gap:8px;
+    margin-bottom:8px;
+    align-items:end;
+}
+
+.lbx-quantity-input {
+    text-align:center;
+    font-weight:bold;
+    border-color:#6366f1;
+}
+
+.lbx-remove-system {
+    width:42px;
+    height:32px;
+    border:none;
+    border-radius:5px;
+    background:#ef4444;
+    color:#fff;
+    cursor:pointer;
+    font-size:14px;
+}
+
+.lbx-add-system-row {
+    margin-top:5px;
+}
+
+.lbx-capacity-hint {
+    font-size:9px;
+    color:#94a3b8;
+    margin-top:3px;
+}
+
+.lbx-selected-total {
+    background:#202030;
+    border:1px solid rgba(255,255,255,.08);
+    border-radius:6px;
+    padding:8px 10px;
+    margin-bottom:12px;
+    font-size:11px;
+    color:#cbd5e1;
+}
+
+.lbx-selected-total strong {
+    color:#a78bfa;
+}
+
+@media (max-width:700px) {
+
+    .lbx-manual-system-row {
+        grid-template-columns:1fr 90px 38px;
+    }
+
+    .lbx-topbar {
+        align-items:flex-start;
+    }
+}
+
+</style>
+
+
+<div class="lbx-app-wrapper">
+
+    <!--======================================================
+        TOP BAR
+    =======================================================-->
+
+    <header class="lbx-topbar">
+
+        <div class="lbx-brand-title">
+
+            🕹️ مدیریت
+            <?php
+            echo esc_html(
+                get_the_title(
+                    $primary_product_id
+                )
+            );
+            ?>
+
+            <span>
+                داشبورد یکپارچه
+            </span>
+
+        </div>
+
+
+        <div class="lbx-nav-actions">
+
+            <button
+                type="button"
+                class="lbx-btn lbx-btn-purple"
+                onclick="lbxTogglePanel('lobix-manual-booking-panel')"
+            >
+                📞 ثبت رزرو تلفنی / حضوری
+            </button>
+
+
+            <button
+                type="button"
+                class="lbx-btn"
+                onclick="lbxTogglePanel('lobix-quick-settings-panel')"
+            >
+                ⚙️ تنظیمات، ظرفیت & قیمت‌ها
+            </button>
+
+
+            <button
+                type="button"
+                class="lbx-btn lbx-btn-green"
+                onclick="lbxTogglePanel('lobix-financial-panel')"
+            >
+                📊 مدیریت مشتریان و مالی
+            </button>
+
+        </div>
+
+    </header>
+
+
+    <?php echo $notice_html; ?>
+
+
+    <!--======================================================
+        STATS
+    =======================================================-->
+
+    <div class="lbx-stats-strip">
+
+        <div class="lbx-stat-box">
+
+            <span class="lbl">
+                درآمد کل این ماه
+            </span>
+
+            <span class="val">
+                <?php
+                echo number_format(
+                    $monthly_earnings
+                );
+                ?>
+                تومان
+            </span>
+
+        </div>
+
+
+        <div class="lbx-stat-box">
+
+            <span class="lbl">
+                تعداد کل رزروها
+            </span>
+
+            <span class="val">
+                <?php
+                echo number_format(
+                    $orders_count
+                );
+                ?>
+                رزرو
+            </span>
+
+        </div>
+
+
+        <div class="lbx-stat-box">
+
+            <span class="lbl">
+                درآمد رزروهای آنلاین
+            </span>
+
+            <span
+                class="val"
+                style="color:#60a5fa;"
+            >
+                <?php
+                echo number_format(
+                    $site_earnings
+                );
+                ?>
+                تومان
+            </span>
+
+        </div>
+
+
+        <div class="lbx-stat-box">
+
+            <span class="lbl">
+                درآمد رزروهای دستی
+            </span>
+
+            <span
+                class="val"
+                style="color:#a78bfa;"
+            >
+                <?php
+                echo number_format(
+                    $manual_earnings
+                );
+                ?>
+                تومان
+            </span>
+
+        </div>
+
+    </div>
+
+
+    <!--======================================================
+        WEEK FILTER
+    =======================================================-->
+
+    <div class="lbx-filter-bar">
+
+        <div class="lbx-week-nav">
+
+            <?php
+
+            $prev_week =
+                add_query_arg(
+                    [
+                        'week_offset' =>
+                            $week_offset - 1,
+
+                        'filter_var_id' =>
+                            $filter_var_id
+                    ]
+                );
+
+            $next_week =
+                add_query_arg(
+                    [
+                        'week_offset' =>
+                            $week_offset + 1,
+
+                        'filter_var_id' =>
+                            $filter_var_id
+                    ]
+                );
+
+            $curr_week =
+                add_query_arg(
+                    [
+                        'week_offset' => 0,
+
+                        'filter_var_id' =>
+                            $filter_var_id
+                    ]
+                );
+
+            ?>
+
+            <a
+                href="<?php echo esc_url($prev_week); ?>"
+            >
+                «« هفته قبل
+            </a>
+
+
+            <a
+                href="<?php echo esc_url($curr_week); ?>"
+                class="<?php echo $week_offset === 0 ? 'active' : ''; ?>"
+            >
+                امروز / هفته جاری
+            </a>
+
+
+            <a
+                href="<?php echo esc_url($next_week); ?>"
+            >
+                هفته بعد »»
+            </a>
+
+        </div>
+
+
+        <div
+            style="display:flex;align-items:center;gap:8px;"
+        >
+
+            <label
+                style="font-size:11px;color:#94a3b8;"
+            >
+                🔍 نمایش سیستم:
+            </label>
+
+
+            <select
+                onchange="location=this.value;"
+                class="lbx-form-input"
+                style="width:auto;padding:3px 8px;"
+            >
+
+                <option
+                    value="<?php
+                    echo esc_url(
+                        add_query_arg(
+                            [
+                                'week_offset' =>
+                                    $week_offset,
+                                'filter_var_id' =>
+                                    -1
+                            ]
+                        )
+                    );
+                    ?>"
+                    <?php selected(
+                        $filter_var_id,
+                        -1
+                    ); ?>
+                >
+                    همه سیستم‌ها
+                </option>
+
+
+                <?php foreach (
+                    $variations_data
+                    as $v_id => $v_data
+                ): ?>
+
+                    <option
+                        value="<?php
+                        echo esc_url(
+                            add_query_arg(
+                                [
+                                    'week_offset' =>
+                                        $week_offset,
+                                    'filter_var_id' =>
+                                        $v_id
+                                ]
+                            )
+                        );
+                        ?>"
+                        <?php selected(
+                            $filter_var_id,
+                            $v_id
+                        ); ?>
+                    >
+
+                        <?php
+                        echo esc_html(
+                            $v_data['title']
+                        );
+                        ?>
+
+                        (ظرفیت:
+                        <?php
+                        echo esc_html(
+                            $v_data['capacity']
+                        );
+                        ?>
+                        )
+
+                    </option>
+
+                <?php endforeach; ?>
+
+            </select>
+
+        </div>
+
+
+        <div
+            style="font-size:11px;color:#94a3b8;"
+        >
+
+            ساعت کاری گیم‌نت:
+
+            <strong
+                style="color:#f59e0b;"
+            >
+                <?php
+                echo sprintf(
+                    '%02d:00',
+                    $work_start_hour
+                );
+                ?>
+
+                الی
+
+                <?php
+                echo sprintf(
+                    '%02d:00',
+                    $work_end_hour
+                );
+                ?>
+            </strong>
+
+        </div>
+
+    </div>
+
+
+    <!--======================================================
+        LEGEND
+    =======================================================-->
+
+    <div class="lbx-legend-bar">
+
+        <div class="lbx-legend-item">
+
+            <div
+                class="lbx-legend-color"
+                style="background:#10b981;"
+            ></div>
+
+            <span>
+                پرداخت شده / آنلاین
+            </span>
+
+        </div>
+
+
+        <div class="lbx-legend-item">
+
+            <div
+                class="lbx-legend-color"
+                style="background:#f59e0b;"
+            ></div>
+
+            <span>
+                در انتظار پرداخت
+            </span>
+
+        </div>
+
+
+        <div class="lbx-legend-item">
+
+            <div
+                class="lbx-legend-color"
+                style="background:#818cf8;"
+            ></div>
+
+            <span>
+                ثبت دستی (تلفنی/حضوری)
+            </span>
+
+        </div>
+
+
+        <div class="lbx-legend-item">
+
+            <div
+                class="lbx-legend-color"
+                style="background:#ef4444;"
+            ></div>
+
+            <span>
+                لغو شده
+            </span>
+
+        </div>
+
+    </div>
+
+
+    <!--======================================================
+        MANUAL BOOKING PANEL
+    =======================================================-->
+
+    <div
+        id="lobix-manual-booking-panel"
+        class="lobix-settings-panel"
+        style="display:none;"
+    >
+
+        <h3
+            id="manual-form-title"
+            style="
+                margin-top:0;
+                color:#a78bfa;
+                font-size:14px;
+                border-bottom:1px solid rgba(255,255,255,.1);
+                padding-bottom:8px;
+            "
+        >
+            📞 ثبت رزرو تلفنی / حضوری جدید
+        </h3>
+
+
+        <form
+            method="post"
+            action=""
+            id="lobix-manual-booking-form"
+        >
+
+            <?php
+            wp_nonce_field(
+                'lobix_manual_booking_action',
+                'lobix_manual_nonce'
+            );
+            ?>
+
+
+            <input
+                type="hidden"
+                name="edit_booking_id"
+                id="manual_edit_booking_id"
+                value=""
+            />
+
+
+            <!--================================================
+                BASIC INFO
+            =================================================-->
+
+            <div
+                style="
+                    display:grid;
+                    grid-template-columns:repeat(auto-fit,minmax(180px,1fr));
+                    gap:12px;
+                    margin-bottom:14px;
+                "
+            >
+
+                <div>
+
+                    <label
+                        style="
+                            font-size:11px;
+                            color:#94a3b8;
+                            display:block;
+                            margin-bottom:4px;
+                        "
+                    >
+                        روز رزرو:
+                    </label>
+
+                    <select
+                        name="manual_day_code"
+                        id="manual_day_code"
+                        class="lbx-form-input"
+                    >
+
+                        <?php foreach (
+                            $week_days as $code => $d_info
+                        ): ?>
+
+                            <option
+                                value="<?php
+                                echo esc_attr(
+                                    $code
+                                );
+                                ?>"
+                            >
+
+                                <?php
+                                echo esc_html(
+                                    $d_info['name'] .
+                                    ' (' .
+                                    $d_info['date'] .
+                                    ')'
+                                );
+                                ?>
+
+                            </option>
+
+                        <?php endforeach; ?>
+
+                    </select>
+
+                </div>
+
+
+                <div>
+
+                    <label
+                        style="
+                            font-size:11px;
+                            color:#94a3b8;
+                            display:block;
+                            margin-bottom:4px;
+                        "
+                    >
+                        ساعت شروع:
+                    </label>
+
+                    <select
+                        name="manual_start_hour"
+                        id="manual_start_hour"
+                        class="lbx-form-input"
+                    >
+
+                        <?php
+                        for (
+                            $h = 0;
+                            $h < 24;
+                            $h++
+                        ):
+                        ?>
+
+                            <option
+                                value="<?php echo $h; ?>"
+                            >
+                                <?php
+                                echo sprintf(
+                                    '%02d:00',
+                                    $h
+                                );
+                                ?>
+                            </option>
+
+                        <?php endfor; ?>
+
+                    </select>
+
+                </div>
+
+
+                <div>
+
+                    <label
+                        style="
+                            font-size:11px;
+                            color:#94a3b8;
+                            display:block;
+                            margin-bottom:4px;
+                        "
+                    >
+                        ساعت پایان:
+                    </label>
+
+                    <select
+                        name="manual_end_hour"
+                        id="manual_end_hour"
+                        class="lbx-form-input"
+                    >
+
+                        <?php
+                        for (
+                            $h = 1;
+                            $h <= 24;
+                            $h++
+                        ):
+                        ?>
+
+                            <option
+                                value="<?php echo $h; ?>"
+                                <?php selected(
+                                    $h,
+                                    1
+                                ); ?>
+                            >
+                                <?php
+                                echo sprintf(
+                                    '%02d:00',
+                                    $h
+                                );
+                                ?>
+                            </option>
+
+                        <?php endfor; ?>
+
+                    </select>
+
+                </div>
+
+
+                <div>
+
+                    <label
+                        style="
+                            font-size:11px;
+                            color:#94a3b8;
+                            display:block;
+                            margin-bottom:4px;
+                        "
+                    >
+                        نام مشتری:
+                    </label>
+
+                    <input
+                        type="text"
+                        name="manual_customer_name"
+                        id="manual_customer_name"
+                        class="lbx-form-input"
+                        placeholder="مثلا: علی محمدی"
+                    />
+
+                </div>
+
+
+                <div>
+
+                    <label
+                        style="
+                            font-size:11px;
+                            color:#94a3b8;
+                            display:block;
+                            margin-bottom:4px;
+                        "
+                    >
+                        شماره تماس:
+                    </label>
+
+                    <input
+                        type="text"
+                        name="manual_customer_phone"
+                        id="manual_customer_phone"
+                        class="lbx-form-input"
+                        placeholder="09123456789"
+                    />
+
+                </div>
+
+
+                <div>
+
+                    <label
+                        style="
+                            font-size:11px;
+                            color:#94a3b8;
+                            display:block;
+                            margin-bottom:4px;
+                        "
+                    >
+                        مبلغ کل رزرو (تومان):
+                    </label>
+
+                    <input
+                        type="number"
+                        name="manual_amount"
+                        id="manual_amount"
+                        class="lbx-form-input"
+                        placeholder="مثلا: 500000"
+                        min="0"
+                    />
+
+                </div>
+
+            </div>
+
+
+            <!--================================================
+                SYSTEM SELECTOR
+            =================================================-->
+
+            <div
+                style="
+                    background:#181824;
+                    border:1px solid rgba(255,255,255,.07);
+                    border-radius:8px;
+                    padding:12px;
+                    margin-bottom:12px;
+                "
+            >
+
+                <div
+                    style="
+                        display:flex;
+                        justify-content:space-between;
+                        align-items:center;
+                        margin-bottom:10px;
+                    "
+                >
+
+                    <div
+                        style="
+                            color:#a78bfa;
+                            font-size:12px;
+                            font-weight:bold;
+                        "
+                    >
+                        🕹️ سیستم‌های مورد نیاز این رزرو
+                    </div>
+
+                </div>
+
+
+                <div
+                    id="lbx-manual-system-rows"
+                >
+
+                    <div
+                        class="lbx-manual-system-row"
+                        data-row="1"
+                    >
+
+                        <div>
+
+                            <label
+                                style="
+                                    font-size:10px;
+                                    color:#94a3b8;
+                                    display:block;
+                                    margin-bottom:4px;
+                                "
+                            >
+                                نوع سیستم:
+                            </label>
+
+                            <select
+                                name="manual_system_rows[0][var_id]"
+                                class="lbx-form-input lbx-system-select"
+                            >
+
+                                <?php
+                                foreach (
+                                    $variations_data
+                                    as $v_id => $v_data
+                                ):
+                                ?>
+
+                                    <option
+                                        value="<?php
+                                        echo esc_attr(
+                                            $v_id
+                                        );
+                                        ?>"
+                                        data-capacity="<?php
+                                        echo esc_attr(
+                                            $v_data['capacity']
+                                        );
+                                        ?>"
+                                    >
+
+                                        <?php
+                                        echo esc_html(
+                                            $v_data['title']
+                                        );
+                                        ?>
+
+                                        —
+                                        ظرفیت:
+                                        <?php
+                                        echo esc_html(
+                                            $v_data['capacity']
+                                        );
+                                        ?>
+
+                                    </option>
+
+                                <?php endforeach; ?>
+
+                            </select>
+
+                        </div>
+
+
+                        <div>
+
+                            <label
+                                style="
+                                    font-size:10px;
+                                    color:#94a3b8;
+                                    display:block;
+                                    margin-bottom:4px;
+                                "
+                            >
+                                تعداد:
+                            </label>
+
+                            <input
+                                type="number"
+                                name="manual_system_rows[0][quantity]"
+                                class="lbx-form-input lbx-quantity-input"
+                                value="1"
+                                min="1"
+                                max="<?php
+                                echo esc_attr(
+                                    reset(
+                                        $variations_data
+                                    )['capacity']
+                                );
+                                ?>"
+                            />
+
+                        </div>
+
+
+                        <button
+                            type="button"
+                            class="lbx-remove-system"
+                            onclick="lbxRemoveSystemRow(this)"
+                            title="حذف سیستم"
+                        >
+                            ×
+                        </button>
+
+                    </div>
+
+                </div>
+
+
+                <button
+                    type="button"
+                    class="lbx-btn lbx-btn-purple lbx-add-system-row"
+                    onclick="lbxAddSystemRow()"
+                >
+                    ＋ افزودن نوع سیستم دیگر
+                </button>
+
+
+                <div
+                    class="lbx-capacity-hint"
+                    style="margin-top:8px;"
+                >
+                    برای هر نوع سیستم می‌توانید تعداد جداگانه وارد کنید.
+                    تعداد بیشتر از ظرفیت تعریف‌شده توسط سیستم پذیرفته نمی‌شود.
+                </div>
+
+            </div>
+
+
+            <!--================================================
+                SELECTED TOTAL
+            =================================================-->
+
+            <div
+                id="lbx-selected-system-summary"
+                class="lbx-selected-total"
+            >
+                تعداد کل سیستم‌های این رزرو:
+                <strong id="lbx-selected-total-number">
+                    1
+                </strong>
+            </div>
+
+
+            <!--================================================
+                NOTE
+            =================================================-->
+
+            <div
+                style="margin-bottom:12px;"
+            >
+
+                <label
+                    style="
+                        font-size:11px;
+                        color:#94a3b8;
+                        display:block;
+                        margin-bottom:4px;
+                    "
+                >
+                    یادداشت / توضیحات:
+                </label>
+
+                <textarea
+                    name="manual_note"
+                    id="manual_note"
+                    class="lbx-form-input"
+                    style="height:50px;"
+                ></textarea>
+
+            </div>
+
+
+            <!--================================================
+                BUTTONS
+            =================================================-->
+
+            <div
+                style="display:flex;gap:10px;flex-wrap:wrap;"
+            >
+
+                <button
+                    type="submit"
+                    name="lobix_add_manual_booking"
+                    id="btn_add_manual"
+                    class="lbx-btn lbx-btn-purple"
+                >
+                    💾 ثبت رزرو تلفنی/حضوری
+                </button>
+
+
+                <button
+                    type="submit"
+                    name="lobix_edit_manual_booking"
+                    id="btn_edit_manual"
+                    class="lbx-btn lbx-btn-green"
+                    style="display:none;"
+                >
+                    ✏️ ویرایش و به‌روزرسانی
+                </button>
+
+
+                <button
+                    type="button"
+                    class="lbx-btn lbx-btn-danger"
+                    onclick="lbxResetManualForm()"
+                >
+                    انصراف
+                </button>
+
+            </div>
+
+        </form>
+
+    </div>
+
+
+    <!--======================================================
+        SETTINGS
+    =======================================================-->
+
+    <div
+        id="lobix-quick-settings-panel"
+        class="lobix-settings-panel"
+        style="display:none;"
+    >
+
+        <h3
+            style="
+                margin-top:0;
+                color:#60a5fa;
+                font-size:14px;
+                border-bottom:1px solid rgba(255,255,255,.1);
+                padding-bottom:8px;
+            "
+        >
+            ⚙️ تنظیمات کلی و پیکربندی سیستم‌های گیم‌نت
+        </h3>
+
+
+        <form
+            method="post"
+            action=""
+        >
+
+            <?php
+            wp_nonce_field(
+                'lobix_dash_save_action',
+                'lobix_dash_nonce'
+            );
+            ?>
+
+
+            <div
+                style="
+                    display:grid;
+                    grid-template-columns:repeat(auto-fit,minmax(200px,1fr));
+                    gap:12px;
+                    margin-bottom:16px;
+                "
+            >
+
+                <div>
+
+                    <label
+                        style="
+                            font-size:11px;
+                            color:#94a3b8;
+                            display:block;
+                            margin-bottom:4px;
+                        "
+                    >
+                        وضعیت کلی گیم‌نت:
+                    </label>
+
+                    <select
+                        name="gamenet_status"
+                        class="lbx-form-input"
+                    >
+
+                        <option
+                            value="instock"
+                            <?php selected(
+                                $current_stock_status,
+                                'instock'
+                            ); ?>
+                        >
+                            🟢 فعال و آماده رزرو
+                        </option>
+
+                        <option
+                            value="outofstock"
+                            <?php selected(
+                                $current_stock_status,
+                                'outofstock'
+                            ); ?>
+                        >
+                            🔴 تعطیل / غیرفعال
+                        </option>
+
+                    </select>
+
+                </div>
+
+
+                <div>
+
+                    <label
+                        style="
+                            font-size:11px;
+                            color:#94a3b8;
+                            display:block;
+                            margin-bottom:4px;
+                        "
+                    >
+                        حالت رزرو:
+                    </label>
+
+                    <select
+                        name="gamenet_booking_mode"
+                        class="lbx-form-input"
+                    >
+
+                        <option
+                            value="auto"
+                            <?php selected(
+                                $current_booking_mode,
+                                'auto'
+                            ); ?>
+                        >
+                            خودکار
+                        </option>
+
+                        <option
+                            value="manual"
+                            <?php selected(
+                                $current_booking_mode,
+                                'manual'
+                            ); ?>
+                        >
+                            دستی
+                        </option>
+
+                    </select>
+
+                </div>
+
+
+                <div>
+
+                    <label
+                        style="
+                            font-size:11px;
+                            color:#94a3b8;
+                            display:block;
+                            margin-bottom:4px;
+                        "
+                    >
+                        ساعت شروع کار:
+                    </label>
+
+                    <select
+                        name="gamenet_work_start"
+                        class="lbx-form-input"
+                    >
+
+                        <?php
+                        for (
+                            $h = 0;
+                            $h < 24;
+                            $h++
+                        ):
+                        ?>
+
+                            <option
+                                value="<?php echo $h; ?>"
+                                <?php selected(
+                                    $work_start_hour,
+                                    $h
+                                ); ?>
+                            >
+                                <?php
+                                echo sprintf(
+                                    '%02d:00',
+                                    $h
+                                );
+                                ?>
+                            </option>
+
+                        <?php endfor; ?>
+
+                    </select>
+
+                </div>
+
+
+                <div>
+
+                    <label
+                        style="
+                            font-size:11px;
+                            color:#94a3b8;
+                            display:block;
+                            margin-bottom:4px;
+                        "
+                    >
+                        ساعت پایان کار:
+                    </label>
+
+                    <select
+                        name="gamenet_work_end"
+                        class="lbx-form-input"
+                    >
+
+                        <?php
+                        for (
+                            $h = 1;
+                            $h <= 24;
+                            $h++
+                        ):
+                        ?>
+
+                            <option
+                                value="<?php echo $h; ?>"
+                                <?php selected(
+                                    $work_end_hour,
+                                    $h
+                                ); ?>
+                            >
+                                <?php
+                                echo sprintf(
+                                    '%02d:00',
+                                    $h
+                                );
+                                ?>
+                            </option>
+
+                        <?php endfor; ?>
+
+                    </select>
+
+                </div>
+
+            </div>
+
+
+            <h4
+                style="
+                    color:#e2e8f0;
+                    font-size:12px;
+                    margin-bottom:8px;
+                "
+            >
+                تنظیم قیمت، گنجایش و توضیحات سیستم‌ها
+            </h4>
+
+
+            <div
+                style="
+                    display:grid;
+                    grid-template-columns:repeat(auto-fit,minmax(280px,1fr));
+                    gap:12px;
+                    margin-bottom:16px;
+                "
+            >
+
+                <?php foreach (
+                    $variations_data as $v_id => $v_data
+                ): ?>
+
+                    <div
+                        style="
+                            background:#202030;
+                            padding:12px;
+                            border-radius:6px;
+                            border:1px solid rgba(255,255,255,.05);
+                        "
+                    >
+
+                        <div
+                            style="
+                                font-weight:bold;
+                                color:#a78bfa;
+                                font-size:12px;
+                                margin-bottom:8px;
+                                border-bottom:1px solid rgba(255,255,255,.05);
+                                padding-bottom:4px;
+                            "
+                        >
+
+                            🕹️
+                            <?php
+                            echo esc_html(
+                                $v_data['title']
+                            );
+                            ?>
+
+                        </div>
+
+
+                        <div
+                            style="
+                                display:grid;
+                                grid-template-columns:1fr 1fr 1fr;
+                                gap:6px;
+                                margin-bottom:8px;
+                            "
+                        >
+
+                            <div>
+
+                                <label
+                                    style="
+                                        font-size:9px;
+                                        color:#94a3b8;
+                                    "
+                                >
+                                    قیمت اصلی:
+                                </label>
+
+                                <input
+                                    type="text"
+                                    name="variation_regular_price[<?php echo $v_id; ?>]"
+                                    value="<?php
+                                    echo esc_attr(
+                                        $v_data['regular_price']
+                                    );
+                                    ?>"
+                                    class="lbx-form-input"
+                                />
+
+                            </div>
+
+
+                            <div>
+
+                                <label
+                                    style="
+                                        font-size:9px;
+                                        color:#94a3b8;
+                                    "
+                                >
+                                    قیمت تخفیف:
+                                </label>
+
+                                <input
+                                    type="text"
+                                    name="variation_sale_price[<?php echo $v_id; ?>]"
+                                    value="<?php
+                                    echo esc_attr(
+                                        $v_data['sale_price']
+                                    );
+                                    ?>"
+                                    class="lbx-form-input"
+                                />
+
+                            </div>
+
+
+                            <div>
+
+                                <label
+                                    style="
+                                        font-size:9px;
+                                        color:#34d399;
+                                        font-weight:bold;
+                                    "
+                                >
+                                    ظرفیت:
+                                </label>
+
+                                <input
+                                    type="number"
+                                    name="variation_capacity[<?php echo $v_id; ?>]"
+                                    value="<?php
+                                    echo esc_attr(
+                                        $v_data['capacity']
+                                    );
+                                    ?>"
+                                    min="1"
+                                    class="lbx-form-input"
+                                    style="border-color:#10b981;"
+                                />
+
+                            </div>
+
+                        </div>
+
+
+                        <div>
+
+                            <label
+                                style="
+                                    font-size:9px;
+                                    color:#94a3b8;
+                                "
+                            >
+                                توضیحات:
+                            </label>
+
+                            <textarea
+                                name="variation_description[<?php echo $v_id; ?>]"
+                                class="lbx-form-input"
+                                style="
+                                    height:40px;
+                                    font-size:11px;
+                                "
+                            ><?php
+                            echo esc_textarea(
+                                $v_data['description']
+                            );
+                            ?></textarea>
+
+                        </div>
+
+                    </div>
+
+                <?php endforeach; ?>
+
+            </div>
+
+
+            <button
+                type="submit"
+                name="lobix_save_dashboard_settings"
+                class="lbx-btn"
+            >
+                💾 ذخیره تغییرات تنظیمات
+            </button>
+
+        </form>
+
+    </div>
+
+
+    <!--======================================================
+        FINANCIAL
+    =======================================================-->
+
+    <div
+        id="lobix-financial-panel"
+        class="lobix-settings-panel"
+        style="display:none;"
+    >
+
+        <div
+            style="
+                display:flex;
+                justify-content:space-between;
+                align-items:center;
+                border-bottom:1px solid rgba(255,255,255,.1);
+                padding-bottom:8px;
+                margin-bottom:12px;
+            "
+        >
+
+            <h3
+                style="
+                    margin:0;
+                    color:#34d399;
+                    font-size:14px;
+                "
+            >
+                📊 گزارش مشتریان و خروجی مالی
+            </h3>
+
+
+            <a
+                href="<?php
+                echo esc_url(
+                    add_query_arg(
+                        'export_gamenet_csv',
+                        '1'
+                    )
+                );
+                ?>"
+                class="lbx-btn lbx-btn-green"
+                style="font-size:11px;"
+            >
+                📥 دریافت CSV / اکسل
+            </a>
+
+        </div>
+
+
+        <div
+            style="max-height:300px;overflow-y:auto;"
+        >
+
+            <table
+                class="lbx-customers-table"
+            >
+
+                <thead>
+
+                    <tr>
+
+                        <th>
+                            نام مشتری
+                        </th>
+
+                        <th>
+                            شماره تماس
+                        </th>
+
+                        <th>
+                            نوع مشتری
+                        </th>
+
+                        <th>
+                            تعداد رزرو
+                        </th>
+
+                        <th>
+                            مجموع پرداختی
+                        </th>
+
+                    </tr>
+
+                </thead>
+
+
+                <tbody>
+
+                    <?php
+                    if (
+                        empty(
+                            $customers_list
+                        )
+                    ):
+                    ?>
+
+                        <tr>
+
+                            <td
+                                colspan="5"
+                                style="text-align:center;color:#94a3b8;"
+                            >
+                                هیچ مشتری یافت نشد.
+                            </td>
+
+                        </tr>
+
+                    <?php else: ?>
+
+                        <?php foreach (
+                            $customers_list as $c_info
+                        ): ?>
+
+                            <tr>
+
+                                <td>
+
+                                    <strong>
+                                        <?php
+                                        echo esc_html(
+                                            $c_info['name']
+                                        );
+                                        ?>
+                                    </strong>
+
+                                </td>
+
+
+                                <td
+                                    style="
+                                        direction:ltr;
+                                        text-align:right;
+                                    "
+                                >
+                                    <?php
+                                    echo esc_html(
+                                        $c_info['phone']
+                                    );
+                                    ?>
+                                </td>
+
+
+                                <td>
+
+                                    <span
+                                        class="lbx-status-badge"
+                                        style="background:#3b82f6;"
+                                    >
+                                        <?php
+                                        echo esc_html(
+                                            $c_info['type']
+                                        );
+                                        ?>
+                                    </span>
+
+                                </td>
+
+
+                                <td>
+                                    <?php
+                                    echo number_format(
+                                        $c_info['booking_count']
+                                    );
+                                    ?>
+                                </td>
+
+
+                                <td
+                                    style="
+                                        color:#10b981;
+                                        font-weight:bold;
+                                    "
+                                >
+                                    <?php
+                                    echo number_format(
+                                        $c_info['total_spent']
+                                    );
+                                    ?>
+                                </td>
+
+                            </tr>
+
+                        <?php endforeach; ?>
+
+                    <?php endif; ?>
+
+                </tbody>
+
+            </table>
+
+        </div>
+
+    </div>
+
+
+    <!--======================================================
+        MAIN SCHEDULE
+    =======================================================-->
+
+    <div class="lbx-sheet-container">
+
+        <table class="lbx-sheet-table">
+
+            <thead>
+
+                <tr>
+
+                    <th
+                        style="
+                            width:130px;
+                            right:0;
+                            z-index:11;
+                        "
+                        class="system-cell"
+                    >
+                        دستگاه / سیستم
+                    </th>
+
+
+                    <th
+                        style="width:75px;"
+                    >
+                        ساعت
+                    </th>
+
+
+                    <?php foreach (
+                        $week_days as $code => $d_info
+                    ): ?>
+
+                        <th
+                            class="<?php
+                            echo $d_info['is_highlight']
+                                ? 'highlight-day'
+                                : '';
+                            ?>"
+                        >
+
+                            <div>
+                                <?php
+                                echo esc_html(
+                                    $d_info['name']
+                                );
+                                ?>
+                            </div>
+
+                            <div
+                                style="
+                                    font-weight:normal;
+                                    font-size:10px;
+                                    opacity:.8;
+                                "
+                            >
+                                <?php
+                                echo esc_html(
+                                    $d_info['date']
+                                );
+                                ?>
+                            </div>
+
+                        </th>
+
+                    <?php endforeach; ?>
+
+                </tr>
+
+            </thead>
+
+
+            <tbody>
+
+                <?php foreach (
+                    $display_variations
+                    as $var_id => $v_data
+                ): ?>
+
+
+                    <?php
+                    for (
+                        $h = 0;
+                        $h < 24;
+                        $h++
+                    ):
+
+                        $h_key =
+                            sprintf(
+                                '%02d',
+                                $h
+                            );
+
+                        $is_off_work =
+                            (
+                                $h < $work_start_hour ||
+                                $h >= $work_end_hour
+                            );
+
+
+                        $row_has_booking = false;
+
+
+                        foreach (
+                            $week_days as $code => $d_info
+                        ) {
+
+                            if (
+                                ! empty(
+                                    $schedule_matrix[
+                                        $var_id
+                                    ][
+                                        $code
+                                    ][
+                                        $h_key
+                                    ]
+                                )
+                            ) {
+
+                                $row_has_booking = true;
+                                break;
+                            }
+                        }
+
+
+                        $row_class =
+                            $row_has_booking
+                            ? ''
+                            : 'empty-row';
+
+
+                        if (
+                            $is_off_work
+                        ) {
+
+                            $row_class .=
+                                ' off-work-row';
+                        }
+
+                    ?>
+
+                        <tr
+                            class="<?php
+                            echo esc_attr(
+                                trim(
+                                    $row_class
+                                )
+                            );
+                            ?>"
+                        >
+
+                            <?php if (
+                                $h === 0
+                            ): ?>
+
+                                <td
+                                    rowspan="24"
+                                    class="system-cell"
+                                >
+
+                                    <div
+                                        style="
+                                            font-size:12px;
+                                            font-weight:bold;
+                                        "
+                                    >
+                                        <?php
+                                        echo esc_html(
+                                            $v_data['title']
+                                        );
+                                        ?>
+                                    </div>
+
+
+                                    <div
+                                        style="
+                                            font-size:9px;
+                                            color:#10b981;
+                                            margin-top:3px;
+                                        "
+                                    >
+                                        ظرفیت:
+                                        <?php
+                                        echo esc_html(
+                                            $v_data['capacity']
+                                        );
+                                        ?>
+                                        سیستم
+                                    </div>
+
+
+                                    <?php if (
+                                        ! empty(
+                                            $v_data['description']
+                                        )
+                                    ): ?>
+
+                                        <div
+                                            style="
+                                                font-size:8px;
+                                                color:#94a3b8;
+                                                font-weight:normal;
+                                                margin-top:2px;
+                                                line-height:1.2;
+                                            "
+                                        >
+                                            <?php
+                                            echo esc_html(
+                                                $v_data['description']
+                                            );
+                                            ?>
+                                        </div>
+
+                                    <?php endif; ?>
+
+                                </td>
+
+                            <?php endif; ?>
+
+
+                            <td
+                                class="hour-cell"
+                            >
+                                <?php
+                                echo sprintf(
+                                    '%02d:00',
+                                    $h
+                                );
+                                ?>
+                            </td>
+
+
+                            <?php foreach (
+                                $week_days as $code => $d_info
+                            ): ?>
+
+                                <td
+                                    class="<?php
+                                    echo $d_info['is_highlight']
+                                        ? 'highlight-day-cell'
+                                        : '';
+                                    ?>"
+                                >
+
+                                    <?php
+
+                                    if (
+                                        isset(
+                                            $schedule_matrix[
+                                                $var_id
+                                            ][
+                                                $code
+                                            ][
+                                                $h_key
+                                            ]
+                                        )
+                                    ) {
+
+                                        $bookings =
+                                            $schedule_matrix[
+                                                $var_id
+                                            ][
+                                                $code
+                                            ][
+                                                $h_key
+                                            ];
+
+
+                                        $current_count = 0;
+
+
+                                        foreach (
+                                            $bookings as $count_booking
+                                        ) {
+
+                                            $current_count +=
+                                                isset(
+                                                    $count_booking[
+                                                        'quantity'
+                                                    ]
+                                                )
+                                                ? max(
+                                                    1,
+                                                    intval(
+                                                        $count_booking[
+                                                            'quantity'
+                                                        ]
+                                                    )
+                                                )
+                                                : 1;
+                                        }
+
+
+                                        if (
+                                            $current_count >=
+                                            $v_data['capacity']
+                                        ) {
+
+                                            echo '
+                                            <div
+                                                style="
+                                                    font-size:8px;
+                                                    background:#dc2626;
+                                                    color:#fff;
+                                                    border-radius:2px;
+                                                    padding:1px 3px;
+                                                    margin-bottom:3px;
+                                                    text-align:center;
+                                                "
+                                            >
+                                                🔴 ظرفیت تکمیل (' .
+                                                $current_count .
+                                                '/' .
+                                                $v_data['capacity'] .
+                                                ')
+                                            </div>';
+                                        }
+
+
+                                        foreach (
+                                            $bookings as $b
+                                        ) {
+
+                                            $card_type_class =
+                                                (
+                                                    $b['type']
+                                                    ===
+                                                    'manual'
+                                                )
+                                                ? 'type-manual'
+                                                : 'status-' .
+                                                $b['status_slug'];
+
+
+                                            ?>
+
+                                            <div
+                                                class="lbx-booking-card <?php
+                                                echo esc_attr(
+                                                    $card_type_class
+                                                );
+                                                ?>"
+                                            >
+
+                                                <div
+                                                    style="
+                                                        font-weight:bold;
+                                                        color:#fff;
+                                                    "
+                                                >
+
+                                                    <?php
+                                                    echo esc_html(
+                                                        $b['customer']
+                                                    );
+                                                    ?>
+
+                                                </div>
+
+
+                                                <div
+                                                    style="
+                                                        font-size:10px;
+                                                        color:#cbd5e1;
+                                                    "
+                                                >
+
+                                                    <?php
+                                                    echo esc_html(
+                                                        $b['variation']
+                                                    );
+                                                    ?>
+
+                                                </div>
+
+
+                                                <?php if (
+                                                    ! empty(
+                                                        $b['quantity']
+                                                    )
+                                                    &&
+                                                    $b['quantity'] > 1
+                                                ): ?>
+
+                                                    <div
+                                                        style="
+                                                            color:#fbbf24;
+                                                            font-size:10px;
+                                                            font-weight:bold;
+                                                            margin-top:2px;
+                                                        "
+                                                    >
+                                                        🖥️
+                                                        ×<?php
+                                                        echo intval(
+                                                            $b['quantity']
+                                                        );
+                                                        ?>
+                                                        سیستم
+                                                    </div>
+
+                                                <?php endif; ?>
+
+
+                                                <?php if (
+                                                    ! empty(
+                                                        $b['amount']
+                                                    )
+                                                ): ?>
+
+                                                    <div
+                                                        style="
+                                                            font-size:10px;
+                                                            color:#34d399;
+                                                            font-weight:bold;
+                                                        "
+                                                    >
+
+                                                        <?php
+                                                        echo number_format(
+                                                            $b['amount']
+                                                        );
+                                                        ?>
+
+                                                        تومان
+
+                                                    </div>
+
+                                                <?php endif; ?>
+
+
+                                                <span
+                                                    class="lbx-status-badge"
+                                                >
+                                                    <?php
+                                                    echo esc_html(
+                                                        $b['status']
+                                                    );
+                                                    ?>
+                                                </span>
+
+
+                                                <?php if (
+                                                    $b['type']
+                                                    ===
+                                                    'manual'
+                                                ): ?>
+
+                                                    <div
+                                                        class="lbx-card-actions"
+                                                    >
+
+                                                        <button
+                                                            type="button"
+                                                            style="
+                                                                background:#3b82f6;
+                                                                color:#fff;
+                                                            "
+                                                            onclick="lbxEditManualBooking('<?php
+                                                                echo esc_js(
+                                                                    $b['id']
+                                                                );
+                                                            ?>')"
+                                                        >
+                                                            ✏️ ویرایش
+                                                        </button>
+
+
+                                                        <form
+                                                            method="post"
+                                                            style="display:inline;"
+                                                            onsubmit="return confirm('آیا از حذف کامل این رزرو مطمئن هستید؟ تمام سیستم‌های این رزرو حذف خواهند شد.');"
+                                                        >
+
+                                                            <?php
+                                                            wp_nonce_field(
+                                                                'lobix_manual_booking_action',
+                                                                'lobix_manual_nonce'
+                                                            );
+                                                            ?>
+
+
+                                                            <input
+                                                                type="hidden"
+                                                                name="delete_booking_id"
+                                                                value="<?php
+                                                                echo esc_attr(
+                                                                    $b['id']
+                                                                );
+                                                                ?>"
+                                                            />
+
+
+                                                            <button
+                                                                type="submit"
+                                                                name="lobix_delete_manual_booking"
+                                                                style="
+                                                                    background:#ef4444;
+                                                                    color:#fff;
+                                                                "
+                                                            >
+                                                                🗑️ حذف
+                                                            </button>
+
+                                                        </form>
+
+                                                    </div>
+
+                                                <?php endif; ?>
+
+                                            </div>
+
+                                            <?php
+                                        }
+                                    }
+
+                                    ?>
+
+                                </td>
+
+                            <?php endforeach; ?>
+
+                        </tr>
+
+                    <?php endfor; ?>
+
+                <?php endforeach; ?>
+
+            </tbody>
+
+        </table>
+
+    </div>
+
+</div>
+
+
+<script>
+
+/*==============================================================
+  LOBIX MANUAL BOOKING JAVASCRIPT
+==============================================================*/
+
+
+var lbxManualVariations =
+    <?php
+    echo wp_json_encode(
+        $variations_data,
+        JSON_UNESCAPED_UNICODE |
+        JSON_UNESCAPED_SLASHES
+    );
+    ?>;
+
+
+var lbxManualBookings =
+    <?php
+    echo wp_json_encode(
+        $manual_booking_js_data,
+        JSON_UNESCAPED_UNICODE |
+        JSON_UNESCAPED_SLASHES
+    );
+    ?>;
+
+
+var lbxSystemRowIndex = 1;
+
+
+/*==============================================================
+  Toggle Panel
+==============================================================*/
+
+function lbxTogglePanel(panelId) {
+
+    var panel =
+        document.getElementById(
+            panelId
+        );
+
+    if (!panel) {
+        return;
+    }
+
+    if (
+        panel.style.display === 'none' ||
+        panel.style.display === ''
+    ) {
+
+        panel.style.display = 'block';
+
+    } else {
+
+        panel.style.display = 'none';
+    }
+}
+
+
+/*==============================================================
+  ساخت HTML گزینه‌های سیستم
+==============================================================*/
+
+function lbxBuildSystemOptions(
+    selectedVarId
+) {
+
+    var html = '';
+
+    Object.keys(
+        lbxManualVariations
+    ).forEach(
+        function(varId) {
+
+            var variation =
+                lbxManualVariations[
+                    varId
+                ];
+
+            var selected =
+                String(varId) ===
+                String(selectedVarId)
+                ? ' selected'
+                : '';
+
+            html +=
+                '<option value="' +
+                escapeHtml(varId) +
+                '" data-capacity="' +
+                escapeHtml(
+                    variation.capacity
+                ) +
+                '"' +
+                selected +
+                '>' +
+
+                escapeHtml(
+                    variation.title
+                ) +
+
+                ' — ظرفیت: ' +
+
+                escapeHtml(
+                    variation.capacity
+                ) +
+
+                '</option>';
+        }
+    );
+
+    return html;
+}
+
+
+/*==============================================================
+  Escape HTML
+==============================================================*/
+
+function escapeHtml(value) {
+
+    var div =
+        document.createElement(
+            'div'
+        );
+
+    div.textContent =
+        value === null ||
+        typeof value === 'undefined'
+        ? ''
+        : value;
+
+    return div.innerHTML;
+}
+
+
+/*==============================================================
+  Update Max Quantity
+==============================================================*/
+
+function lbxUpdateRowCapacity(row) {
+
+    if (!row) {
+        return;
+    }
+
+    var select =
+        row.querySelector(
+            '.lbx-system-select'
+        );
+
+    var quantity =
+        row.querySelector(
+            '.lbx-quantity-input'
+        );
+
+    if (
+        !select ||
+        !quantity
+    ) {
+        return;
+    }
+
+    var option =
+        select.options[
+            select.selectedIndex
+        ];
+
+    if (!option) {
+        return;
+    }
+
+    var capacity =
+        parseInt(
+            option.getAttribute(
+                'data-capacity'
+            ),
+            10
+        );
+
+    if (
+        isNaN(capacity) ||
+        capacity < 1
+    ) {
+        capacity = 1;
+    }
+
+    quantity.max =
+        capacity;
+
+    var current =
+        parseInt(
+            quantity.value,
+            10
+        );
+
+    if (
+        isNaN(current) ||
+        current < 1
+    ) {
+
+        quantity.value = 1;
+
+    } else if (
+        current > capacity
+    ) {
+
+        quantity.value =
+            capacity;
+    }
+
+
+    lbxUpdateSelectedTotal();
+}
+
+
+/*==============================================================
+  Update total selected systems
+==============================================================*/
+
+function lbxUpdateSelectedTotal() {
+
+    var total = 0;
+
+    document
+        .querySelectorAll(
+            '#lbx-manual-system-rows .lbx-quantity-input'
+        )
+        .forEach(
+            function(input) {
+
+                var value =
+                    parseInt(
+                        input.value,
+                        10
+                    );
+
+                if (
+                    !isNaN(value) &&
+                    value > 0
+                ) {
+
+                    total += value;
+                }
+            }
+        );
+
+
+    var target =
+        document.getElementById(
+            'lbx-selected-total-number'
+        );
+
+    if (target) {
+
+        target.textContent =
+            total;
+    }
+}
+
+
+/*==============================================================
+  Add System Row
+==============================================================*/
+
+function lbxAddSystemRow(
+    selectedVarId,
+    quantity
+) {
+
+    var container =
+        document.getElementById(
+            'lbx-manual-system-rows'
+        );
+
+    if (!container) {
+        return;
+    }
+
+
+    var index =
+        lbxSystemRowIndex++;
+
+
+    var firstVarId =
+        Object.keys(
+            lbxManualVariations
+        )[0] || 0;
+
+
+    if (
+        typeof selectedVarId ===
+        'undefined' ||
+        selectedVarId === null
+    ) {
+
+        selectedVarId =
+            firstVarId;
+    }
+
+
+    if (
+        typeof quantity ===
+        'undefined' ||
+        quantity === null
+    ) {
+
+        quantity = 1;
+    }
+
+
+    var row =
+        document.createElement(
+            'div'
+        );
+
+    row.className =
+        'lbx-manual-system-row';
+
+
+    row.setAttribute(
+        'data-row',
+        index
+    );
+
+
+    row.innerHTML =
+
+        '<div>' +
+
+            '<label style="' +
+                'font-size:10px;' +
+                'color:#94a3b8;' +
+                'display:block;' +
+                'margin-bottom:4px;' +
+            '">' +
+
+                'نوع سیستم:' +
+
+            '</label>' +
+
+            '<select ' +
+                'name="manual_system_rows[' +
+                    index +
+                '][var_id]" ' +
+                'class="lbx-form-input lbx-system-select"' +
+            '>' +
+
+                lbxBuildSystemOptions(
+                    selectedVarId
+                ) +
+
+            '</select>' +
+
+        '</div>' +
+
+
+        '<div>' +
+
+            '<label style="' +
+                'font-size:10px;' +
+                'color:#94a3b8;' +
+                'display:block;' +
+                'margin-bottom:4px;' +
+            '">' +
+
+                'تعداد:' +
+
+            '</label>' +
+
+            '<input ' +
+                'type="number" ' +
+                'name="manual_system_rows[' +
+                    index +
+                '][quantity]" ' +
+                'class="lbx-form-input lbx-quantity-input" ' +
+                'value="' +
+                    escapeHtml(quantity) +
+                '" ' +
+                'min="1" ' +
+                'max="1"' +
+            '/>' +
+
+        '</div>' +
+
+
+        '<button ' +
+            'type="button" ' +
+            'class="lbx-remove-system" ' +
+            'onclick="lbxRemoveSystemRow(this)" ' +
+            'title="حذف سیستم"' +
+        '>' +
+
+            '×' +
+
+        '</button>';
+
+
+    container.appendChild(
+        row
+    );
+
+
+    var select =
+        row.querySelector(
+            '.lbx-system-select'
+        );
+
+    if (select) {
+
+        select.addEventListener(
+            'change',
+            function() {
+
+                lbxUpdateRowCapacity(
+                    row
+                );
+            }
+        );
+    }
+
+
+    var quantityInput =
+        row.querySelector(
+            '.lbx-quantity-input'
+        );
+
+    if (quantityInput) {
+
+        quantityInput.addEventListener(
+            'input',
+            function() {
+
+                lbxUpdateRowCapacity(
+                    row
+                );
+            }
+        );
+    }
+
+
+    lbxUpdateRowCapacity(
+        row
+    );
+}
+
+
+/*==============================================================
+  Remove System Row
+==============================================================*/
+
+function lbxRemoveSystemRow(
+    button
+) {
+
+    var container =
+        document.getElementById(
+            'lbx-manual-system-rows'
+        );
+
+    if (!container) {
+        return;
+    }
+
+
+    var rows =
+        container.querySelectorAll(
+            '.lbx-manual-system-row'
+        );
+
+
+    if (rows.length <= 1) {
+
+        alert(
+            'حداقل یک نوع سیستم باید در رزرو وجود داشته باشد.'
+        );
+
+        return;
+    }
+
+
+    var row =
+        button.closest(
+            '.lbx-manual-system-row'
+        );
+
+    if (row) {
+
+        row.remove();
+
+        lbxUpdateSelectedTotal();
+    }
+}
+
+
+/*==============================================================
+  Reset Form
+==============================================================*/
+
+function lbxResetManualForm() {
+
+    var form =
+        document.getElementById(
+            'lobix-manual-booking-form'
+        );
+
+    if (!form) {
+        return;
+    }
+
+
+    document.getElementById(
+        'manual-form-title'
+    ).innerText =
+        '📞 ثبت رزرو تلفنی / حضوری جدید';
+
+
+    document.getElementById(
+        'manual_edit_booking_id'
+    ).value = '';
+
+
+    document.getElementById(
+        'manual_customer_name'
+    ).value = '';
+
+
+    document.getElementById(
+        'manual_customer_phone'
+    ).value = '';
+
+
+    document.getElementById(
+        'manual_amount'
+    ).value = '';
+
+
+    document.getElementById(
+        'manual_note'
+    ).value = '';
+
+
+    document.getElementById(
+        'btn_add_manual'
+    ).style.display =
+        'inline-flex';
+
+
+    document.getElementById(
+        'btn_edit_manual'
+    ).style.display =
+        'none';
+
+
+    var container =
+        document.getElementById(
+            'lbx-manual-system-rows'
+        );
+
+
+    if (container) {
+
+        container.innerHTML = '';
+
+        lbxSystemRowIndex = 1;
+
+        lbxAddSystemRow();
+    }
+
+
+    document.getElementById(
+        'lobix-manual-booking-panel'
+    ).style.display =
+        'none';
+
+
+    lbxUpdateSelectedTotal();
+}
+
+
+/*==============================================================
+  Edit Manual Booking
+==============================================================*/
+
+function lbxEditManualBooking(
+    bookingId
+) {
+
+    if (
+        !lbxManualBookings[
+            bookingId
+        ]
+    ) {
+
+        alert(
+            'اطلاعات این رزرو پیدا نشد. صفحه را Refresh کنید.'
+        );
+
+        return;
+    }
+
+
+    var booking =
+        lbxManualBookings[
+            bookingId
+        ];
+
+
+    var panel =
+        document.getElementById(
+            'lobix-manual-booking-panel'
+        );
+
+
+    if (!panel) {
+        return;
+    }
+
+
+    panel.style.display =
+        'block';
+
+
+    document.getElementById(
+        'manual-form-title'
+    ).innerText =
+        '✏️ ویرایش رزرو تلفنی / حضوری';
+
+
+    document.getElementById(
+        'manual_edit_booking_id'
+    ).value =
+        booking.id;
+
+
+    document.getElementById(
+        'manual_customer_name'
+    ).value =
+        booking.customer || '';
+
+
+    document.getElementById(
+        'manual_customer_phone'
+    ).value =
+        booking.phone || '';
+
+
+    document.getElementById(
+        'manual_amount'
+    ).value =
+        booking.amount || '';
+
+
+    document.getElementById(
+        'manual_note'
+    ).value =
+        booking.note || '';
+
+
+    document.getElementById(
+        'manual_day_code'
+    ).value =
+        booking.day_code || '';
+
+
+    document.getElementById(
+        'manual_start_hour'
+    ).value =
+        booking.start_hour;
+
+
+    document.getElementById(
+        'manual_end_hour'
+    ).value =
+        booking.end_hour;
+
+
+    document.getElementById(
+        'btn_add_manual'
+    ).style.display =
+        'none';
+
+
+    document.getElementById(
+        'btn_edit_manual'
+    ).style.display =
+        'inline-flex';
+
+
+    var container =
+        document.getElementById(
+            'lbx-manual-system-rows'
+        );
+
+
+    container.innerHTML = '';
+
+    lbxSystemRowIndex = 1;
+
+
+    /*
+     * systems به شکل:
+     *
+     * {
+     *   "123": 3,
+     *   "456": 2
+     * }
+     */
+
+    var systems =
+        booking.systems || {};
+
+
+    var systemKeys =
+        Object.keys(
+            systems
+        );
+
+
+    if (
+        systemKeys.length === 0
+    ) {
+
+        lbxAddSystemRow();
+
+    } else {
+
+        systemKeys.forEach(
+            function(varId) {
+
+                lbxAddSystemRow(
+                    varId,
+                    systems[varId]
+                );
+            }
+        );
+    }
+
+
+    lbxUpdateSelectedTotal();
+
+
+    setTimeout(
+        function() {
+
+            window.scrollTo({
+                top:
+                    panel.offsetTop -
+                    50,
+
+                behavior:
+                    'smooth'
+            });
+
+        },
+        50
+    );
+}
+
+
+/*==============================================================
+  Form Submit Safety
+==============================================================*/
+
+document.addEventListener(
+    'DOMContentLoaded',
+    function() {
+
+        var container =
+            document.getElementById(
+                'lbx-manual-system-rows'
+            );
+
+
+        if (container) {
+
+            var initialRow =
+                container.querySelector(
+                    '.lbx-manual-system-row'
+                );
+
+
+            if (initialRow) {
+
+                var select =
+                    initialRow.querySelector(
+                        '.lbx-system-select'
+                    );
+
+                var quantity =
+                    initialRow.querySelector(
+                        '.lbx-quantity-input'
+                    );
+
+
+                if (select) {
+
+                    select.addEventListener(
+                        'change',
+                        function() {
+
+                            lbxUpdateRowCapacity(
+                                initialRow
+                            );
+                        }
+                    );
+                }
+
+
+                if (quantity) {
+
+                    quantity.addEventListener(
+                        'input',
+                        function() {
+
+                            lbxUpdateRowCapacity(
+                                initialRow
+                            );
+                        }
+                    );
+                }
+
+
+                lbxUpdateRowCapacity(
+                    initialRow
+                );
+            }
+
+
+            lbxUpdateSelectedTotal();
+        }
+
+
+        var form =
+            document.getElementById(
+                'lobix-manual-booking-form'
+            );
+
+
+        if (form) {
+
+            form.addEventListener(
+                'submit',
+                function(event) {
+
+                    var rows =
+                        form.querySelectorAll(
+                            '.lbx-manual-system-row'
+                        );
+
+
+                    if (
+                        rows.length === 0
+                    ) {
+
+                        event.preventDefault();
+
+                        alert(
+                            'حداقل یک سیستم باید انتخاب شود.'
+                        );
+
+                        return false;
+                    }
+
+
+                    var valid =
+                        false;
+
+
+                    rows.forEach(
+                        function(row) {
+
+                            var quantity =
+                                row.querySelector(
+                                    '.lbx-quantity-input'
+                                );
+
+                            if (!quantity) {
+                                return;
+                            }
+
+                            var value =
+                                parseInt(
+                                    quantity.value,
+                                    10
+                                );
+
+
+                            if (
+                                !isNaN(value) &&
+                                value > 0
+                            ) {
+
+                                valid = true;
+                            }
+                        }
+                    );
+
+
+                    if (!valid) {
+
+                        event.preventDefault();
+
+                        alert(
+                            'تعداد حداقل یکی از سیستم‌ها باید بیشتر از صفر باشد.'
+                        );
+
+                        return false;
+                    }
+
+
+                    return true;
+                }
+            );
+        }
+    }
+);
+
+</script>
+
+<?php
+
+    return ob_get_clean();
+}
+
+
+add_shortcode(
+    'gamenet_dashboard',
+    'lobix_gamenet_dashboard_shortcode'
+);
+
