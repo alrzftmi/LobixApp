@@ -766,7 +766,7 @@ final class LOBIX_Gamenet_Dashboard_Rewrite {
             let mins=(timeMinutes(end.value)-timeMinutes(start.value)+1440)%1440;if(mins===0)mins=1440;
             let total=0;
             document.querySelectorAll('input[name="manual_system_ids[]"]:checked').forEach(cb=>{total+=(Number(priceMap[String(cb.dataset.variation||'0')])||0)*mins/60;});
-            const fallback=$('select[name="manual_fallback_variation"]'),qty=$('input[name="manual_fallback_quantity]');
+            const fallback=$('select[name="manual_fallback_variation"]'),qty=$('input[name="manual_fallback_quantity"]');
             const hasPhysical=document.querySelectorAll('input[name="manual_system_ids[]"]').length>0;
             if(!hasPhysical&&fallback){const opt=fallback.options[fallback.selectedIndex];total=(Number(opt&&opt.dataset.price)||Number(priceMap[fallback.value])||0)*mins/60*Math.max(1,Number(qty&&qty.value||1));}
             const amount=$('#lbxgd-amount'),display=$('#lbxgd-amount-display');
