@@ -3876,9 +3876,9 @@ public static function public_booking_map_route($request) {
         if (is_wp_error($product)) {
             return $product;
         }
-        $work_window = self::work_window_minutes($product_id);
-        if (is_wp_error($work_window)) return $work_window;
-
+        // Sync and dashboard statistics must remain readable even when a
+        // gamenet has not configured its working hours yet. Endpoints that
+        // create bookings or calculate availability validate hours separately.
         $range = self::request_sync_range($request);
         if (is_wp_error($range)) {
             return $range;
