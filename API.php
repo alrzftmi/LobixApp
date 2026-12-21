@@ -1293,6 +1293,9 @@ private static function work_window_minutes($product_id, $variation_id = 0) {
         if (is_wp_error($product)) {
             return $product;
         }
+        $work_window = self::work_window_minutes($product_id);
+        if (is_wp_error($work_window)) return $work_window;
+
         $data = self::gamenet_payload($product);
         return self::ok(array('gamenet' => $data, 'product' => $data, 'variations' => $data['variations']));
     }
@@ -3873,6 +3876,9 @@ public static function public_booking_map_route($request) {
         if (is_wp_error($product)) {
             return $product;
         }
+        $work_window = self::work_window_minutes($product_id);
+        if (is_wp_error($work_window)) return $work_window;
+
         $range = self::request_sync_range($request);
         if (is_wp_error($range)) {
             return $range;
