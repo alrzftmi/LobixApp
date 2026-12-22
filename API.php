@@ -2805,8 +2805,8 @@ public static function public_booking_map_route($request) {
         $manuals = $manual_cache[$cache_key];
         if (is_wp_error($manuals)) return $manuals;
 
-        // Five-minute availability exposes many more slices than the legacy
-        // quarter-hour grid. Fetch WooCommerce reservations once per product/date
+        // Five-minute availability exposes more slices than the previous
+        // fifteen-minute grid. Fetch WooCommerce reservations once per product/date
         // per request instead of repeating the same order query for every slice.
         $online_key = $cache_key . '|' . (string) $date;
         if (!array_key_exists($online_key, $online_cache)) {
