@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          grep -Fq 'const VERSION               = \'2.4.7\';' API.php
+          grep -Fq "const VERSION               = '2.4.7';" API.php
           grep -Fq '$duration_minutes < 5' API.php
           grep -Fq '$minute += 5' API.php
           grep -Fq '$slot_end = $minute + 5;' API.php
