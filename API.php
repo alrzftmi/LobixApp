@@ -3977,6 +3977,10 @@ public static function public_booking_map_route($request) {
             $legacy_hours[] = array('hour' => $hour_index % 24, 'time' => self::minutes_to_time($hour_minute), 'capacity' => (int) $capacity, 'reserved' => (int) $reserved, 'available' => $available, 'bookable' => $available > 0 && !self::booking_disabled($product));
         }
         $availability_data = array(
+            // The Windows operator client gates five-minute slots on this
+            // explicit version field. Keep it in the root response and the
+            // nested availability object for both current and future clients.
+            'api_version' => self::VERSION,
             'product_id' => (int) $product_id, 'variation_id' => (int) $variation_id,
             'date' => $date, 'date_iso' => $date,
             'system_numbers' => isset($variant['system_numbers']) ? $variant['system_numbers'] : array(),
