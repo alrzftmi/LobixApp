@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
 if (!class_exists('LBXOP_API')) {
 final class LBXOP_API {
     const NS                    = 'lobix/operator/v2';
-    const VERSION               = '2.4.6';
+    const VERSION               = '2.4.7';
     const TOKEN_SELECTOR_META   = '_lbxop_token_selector';
     const TOKEN_HASH_META       = '_lbxop_token_hash';
     const TOKEN_CREATED_META    = '_lbxop_token_created';
