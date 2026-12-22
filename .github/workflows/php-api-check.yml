@@ -1,0 +1,40 @@
+name: Operator API PHP checks
+
+on:
+  push:
+    branches:
+      - quality/5-minute-booking-2026-12
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  php-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          coverage: none
+
+      - name: Validate API PHP syntax
+        run: php -l API.php
+
+      - name: Verify five-minute contract is consistent
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -Fq 'const VERSION               = \'2.4.7\';' API.php
+          grep -Fq '$duration_minutes < 5' API.php
+          grep -Fq '$minute += 5' API.php
+          grep -Fq '$slot_end = $minute + 5;' API.php
+          grep -Fq '($start_minute % 5) !== 0' API.php
+          if grep -Eq '%[[:space:]]*15|\+= 15|quarter-hour|quarter.hour|۱۵ دقیقه‌ای' API.php; then
+            echo 'Legacy 15-minute restrictions remain in API.php.'
+            exit 1
+          fi
