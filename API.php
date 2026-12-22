@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
 if (!class_exists('LBXOP_API')) {
 final class LBXOP_API {
     const NS                    = 'lobix/operator/v2';
-    const VERSION               = '2.4.6';
+    const VERSION               = '2.4.7';
     const TOKEN_SELECTOR_META   = '_lbxop_token_selector';
     const TOKEN_HASH_META       = '_lbxop_token_hash';
     const TOKEN_CREATED_META    = '_lbxop_token_created';
@@ -300,52 +300,41 @@ final class LBXOP_API {
  * مثال: 10:00 تا 04:00 روز بعد.
  */
 private static function work_window_minutes($product_id, $variation_id = 0) {
-
     $product_id = absint($product_id);
-
-    if (!$product_id) {
-        return array(
-            'start' => 600,
-            'end'   => 1680
+    if (!$product_id || get_post_type($product_id) !== 'product') {
+        return self::fail(
+            'invalid_gamenet',
+            'شناسه گیمنت برای دریافت ساعت کاری معتبر نیست.',
+            422
         );
     }
 
-    // فقط اطلاعات محصول اصلی گیم‌نت خوانده می‌شود.
-    // اطلاعات Variation عمداً نادیده گرفته می‌شود.
-    $start_raw = (string) get_post_meta(
-        $product_id,
-        '_gamenet_work_start',
-        true
-    );
-
-    $end_raw = (string) get_post_meta(
-        $product_id,
-        '_gamenet_work_end',
-        true
-    );
-
+    // ساعت کاری فقط از متای محصول اصلی گیمنت خوانده می‌شود.
+    // هیچ ساعت پیش‌فرض یا جایگزین سراسری مجاز نیست.
+    $start_raw = get_post_meta($product_id, '_gamenet_work_start', true);
+    $end_raw = get_post_meta($product_id, '_gamenet_work_end', true);
     $start = self::time_to_minutes($start_raw);
-    $end   = self::time_to_minutes($end_raw);
+    $end = self::time_to_minutes($end_raw);
 
-    // مقادیر پیش‌فرض: 10 صبح تا 4 صبح روز بعد
-    if ($start === false) {
-        $start = 600;
+    if ($start === false || $end === false || $start === $end) {
+        return self::fail(
+            'gamenet_work_hours_not_configured',
+            'ساعت کاری این گیمنت در سایت ثبت نشده یا معتبر نیست. لطفاً ساعت شروع و پایان را در تنظیمات گیمنت ذخیره کنید.',
+            422,
+            array(
+                'product_id' => $product_id,
+                'work_start' => is_scalar($start_raw) ? (string) $start_raw : '',
+                'work_end' => is_scalar($end_raw) ? (string) $end_raw : '',
+            )
+        );
     }
 
-    if ($end === false) {
-        $end = 240;
-    }
-
-    // اگر پایان کمتر یا مساوی شروع باشد،
-    // پایان متعلق به روز بعد محسوب می‌شود.
-    if ($end <= $start) {
+    // پایان کوچک‌تر از شروع یعنی پایان در روز بعد.
+    if ($end < $start) {
         $end += 1440;
     }
 
-    return array(
-        'start' => $start,
-        'end'   => $end
-    );
+    return array('start' => $start, 'end' => $end);
 }
 
 
@@ -374,13 +363,13 @@ private static function work_window_minutes($product_id, $variation_id = 0) {
             if ($start_clock === false || $end_clock === false) return false;
             $minutes = $end_clock - $start_clock;
             if ($minutes <= 0) $minutes += 1440;
-            if (($end_clock % 15) !== 0) return false;
+            if (($end_clock % 5) !== 0) return false;
         } else {
             $raw_hours = self::input($request, array('hours', 'duration'), isset($fallback['hours']) ? $fallback['hours'] : 1);
             if (!is_numeric($raw_hours)) return false;
             $minutes = (int) round(((float) $raw_hours) * 60);
         }
-        return ($minutes >= 15 && $minutes <= 1440 && ($minutes % 15) === 0) ? $minutes : false;
+        return ($minutes >= 5 && $minutes <= 1440 && ($minutes % 5) === 0) ? $minutes : false;
     }
 
     private static function row_start_minute($record) {
@@ -1304,6 +1293,9 @@ private static function work_window_minutes($product_id, $variation_id = 0) {
         if (is_wp_error($product)) {
             return $product;
         }
+        $work_window = self::work_window_minutes($product_id);
+        if (is_wp_error($work_window)) return $work_window;
+
         $data = self::gamenet_payload($product);
         return self::ok(array('gamenet' => $data, 'product' => $data, 'variations' => $data['variations']));
     }
@@ -1321,6 +1313,7 @@ private static function work_window_minutes($product_id, $variation_id = 0) {
         if (is_wp_error($product)) return $product;
 
         $window = self::work_window_minutes($product_id);
+        if (is_wp_error($window)) return $window;
         return self::ok(array(
             'product_id' => (int) $product_id,
             'work_start' => self::minutes_to_time($window['start'] % 1440),
@@ -1350,8 +1343,8 @@ private static function work_window_minutes($product_id, $variation_id = 0) {
         }
         $start_minute = self::time_to_minutes($start);
         $end_minute = self::time_to_minutes($end);
-        if (($start_minute % 15) !== 0 || ($end_minute % 15) !== 0) {
-            return self::fail('invalid_work_hours_step', 'ساعت شروع و پایان باید روی فاصله‌های ۱۵ دقیقه‌ای باشند.', 422);
+        if (($start_minute % 5) !== 0 || ($end_minute % 5) !== 0) {
+            return self::fail('invalid_work_hours_step', 'ساعت شروع و پایان باید روی فاصله‌های ۵ دقیقه‌ای باشند.', 422);
         }
         if ($start_minute === $end_minute) {
             return self::fail('invalid_work_hours_range', 'ساعت شروع و پایان نمی‌توانند یکسان باشند.', 422);
@@ -1379,6 +1372,7 @@ private static function work_window_minutes($product_id, $variation_id = 0) {
         }
 
         $window = self::work_window_minutes($product_id);
+        if (is_wp_error($window)) return $window;
         return self::ok(array(
             'product_id' => (int) $product_id,
             'work_start' => self::minutes_to_time($window['start'] % 1440),
@@ -2062,8 +2056,9 @@ if (
         $date = self::clean_date((string) self::input($request, array('date_iso', 'date'), ''));
         $start = self::clean_time((string) self::input($request, array('start_time', 'time'), ''));
         $duration_minutes = self::request_duration_minutes($request, $start);
-        if (!$date || $start === false || $duration_minutes === false || (self::time_to_minutes($start) % 15) !== 0) return self::fail('invalid_time_range', 'تاریخ، ساعت شروع و پایان معتبر الزامی است.', 422);
+        if (!$date || $start === false || $duration_minutes === false || (self::time_to_minutes($start) % 5) !== 0) return self::fail('invalid_time_range', 'تاریخ، ساعت شروع و پایان معتبر الزامی است.', 422);
         $work = self::work_window_minutes($product_id);
+        if (is_wp_error($work)) return $work;
         $start_minute = self::booking_start_minute($start, $work['start'], $work['end']);
         if (
             $start_minute === false ||
@@ -2172,10 +2167,11 @@ public static function public_booking_map_route($request) {
     );
 
     $duration_minutes = self::request_duration_minutes($request, $start);
-    if (!$date || $start === false || $duration_minutes === false || (self::time_to_minutes($start) % 15) !== 0) {
+    if (!$date || $start === false || $duration_minutes === false || (self::time_to_minutes($start) % 5) !== 0) {
         return self::fail('invalid_time_range', 'تاریخ، ساعت شروع و پایان رزرو معتبر نیست.', 422);
     }
     $work = self::work_window_minutes($product_id);
+    if (is_wp_error($work)) return $work;
     $start_minute = self::booking_start_minute($start, $work['start'], $work['end']);
     $hours = $duration_minutes / 60;
 
@@ -2770,9 +2766,10 @@ public static function public_booking_map_route($request) {
         if (!$date) return self::fail('invalid_date', 'تاریخ رزرو معتبر نیست.', 422);
         $product_id = (int) $product->get_id();
         $window = self::work_window_minutes($product_id, $variation_id);
+        if (is_wp_error($window)) return $window;
         $start_minute = self::booking_start_minute($start_time, $window['start'], $window['end']);
         $duration_minutes = (int) $duration_minutes;
-        if ($start_minute === false || $duration_minutes < 15 || $duration_minutes > 1440 || $duration_minutes % 15 !== 0) {
+        if ($start_minute === false || $duration_minutes < 5 || $duration_minutes > 1440 || $duration_minutes % 5 !== 0) {
             return self::fail('invalid_time_range', 'ساعت یا مدت رزرو معتبر نیست.', 422);
         }
         $end_minute = $start_minute + $duration_minutes;
@@ -2802,10 +2799,21 @@ public static function public_booking_map_route($request) {
 
     private static function reservations_for_interval($product_id, $variation_id, $date, $start_minute, $end_minute, $exclude_booking_id = '') {
         static $manual_cache = array();
+        static $online_cache = array();
         $cache_key = absint($product_id);
         if (!array_key_exists($cache_key, $manual_cache)) $manual_cache[$cache_key] = self::get_manuals_authoritative($product_id);
         $manuals = $manual_cache[$cache_key];
         if (is_wp_error($manuals)) return $manuals;
+
+        // Five-minute availability exposes more slices than the previous
+        // fifteen-minute grid. Fetch WooCommerce reservations once per product/date
+        // per request instead of repeating the same order query for every slice.
+        $online_key = $cache_key . '|' . (string) $date;
+        if (!array_key_exists($online_key, $online_cache)) {
+            $online_cache[$online_key] = self::online_bookings($product_id, $date, $date);
+        }
+        $online = $online_cache[$online_key];
+        if (is_wp_error($online)) return $online;
         $reserved_ids = array();
         foreach ($manuals as $record) {
             if (!isset($record['id']) || (string) $record['id'] === (string) $exclude_booking_id) continue;
@@ -2820,7 +2828,6 @@ public static function public_booking_map_route($request) {
         }
         $reserved = 0;
         foreach ($reserved_ids as $count) $reserved += $count;
-        $online = self::online_bookings($product_id, $date, $date);
         foreach ($online as $booking) {
             if (!self::online_booking_occupies_capacity($booking) || (int) $booking['variation_id'] !== (int) $variation_id) continue;
             $bs = isset($booking['start_minute']) ? (int) $booking['start_minute'] : self::time_to_minutes($booking['start_time']);
@@ -2840,8 +2847,8 @@ public static function public_booking_map_route($request) {
             if ($quantity < 1) continue;
             $capacity = self::get_capacity($product_id, $variation_id, $variation_data);
             if ($capacity < 1) return self::fail('capacity_not_configured', 'ظرفیت این سرویس تنظیم نشده است.', 422, array('variation_id' => $variation_id));
-            for ($minute = (int) $start_minute; $minute < (int) $end_minute; $minute += 15) {
-                $slice_end = min($minute + 15, (int) $end_minute);
+            for ($minute = (int) $start_minute; $minute < (int) $end_minute; $minute += 5) {
+                $slice_end = min($minute + 5, (int) $end_minute);
                 $reserved = self::reservations_for_interval($product_id, $variation_id, $date, $minute, $slice_end, $exclude_booking_id);
                 if (is_wp_error($reserved)) return $reserved;
                 if (((int) $reserved + $quantity) > $capacity) {
@@ -2952,9 +2959,9 @@ public static function public_booking_map_route($request) {
                     if (
                         is_finite($candidate) &&
                         abs($candidate - round($candidate)) < 0.000001 &&
-                        $candidate >= 15 &&
+                        $candidate >= 5 &&
                         $candidate <= 1440 &&
-                        ((int) round($candidate) % 15) === 0
+                        ((int) round($candidate) % 5) === 0
                     ) {
                         $candidate_minutes = (int) round($candidate);
                     }
@@ -2966,9 +2973,9 @@ public static function public_booking_map_route($request) {
                     if (
                         is_finite($candidate) &&
                         abs($candidate - round($candidate)) < 0.000001 &&
-                        $candidate >= 15 &&
+                        $candidate >= 5 &&
                         $candidate <= 1440 &&
-                        ((int) round($candidate) % 15) === 0
+                        ((int) round($candidate) % 5) === 0
                     ) {
                         $candidate_minutes = (int) round($candidate);
                     }
@@ -2980,10 +2987,11 @@ public static function public_booking_map_route($request) {
                 // Persisted business-day minute prevents later work-hour edits
                 // from moving an already-created overnight reservation to another date.
                 $stored_start_minute = $item->get_meta('_lx_start_minute', true);
-                if (is_numeric($stored_start_minute) && (int) $stored_start_minute >= 0 && (int) $stored_start_minute < 2880 && ((int) $stored_start_minute % 15) === 0) {
+                if (is_numeric($stored_start_minute) && (int) $stored_start_minute >= 0 && (int) $stored_start_minute < 2880 && ((int) $stored_start_minute % 5) === 0) {
                     $start_minute = (int) $stored_start_minute;
                 } else {
                     $work_window = self::work_window_minutes($product_id, (int) $item->get_variation_id());
+                    if (is_wp_error($work_window)) continue;
                     $start_minute = self::booking_start_minute($start_time, $work_window['start'], $work_window['end']);
                 }
                 if ($start_minute === false) continue;
@@ -3342,8 +3350,8 @@ public static function public_booking_map_route($request) {
         $note = sanitize_textarea_field((string) self::input($request, array('note', 'description'), isset($fallback['note']) ? $fallback['note'] : ''));
         $amount = self::format_amount(self::input($request, array('amount', 'price', 'total'), isset($fallback['amount']) ? $fallback['amount'] : 0));
         if (!$date) return self::fail('invalid_date', 'تاریخ رزرو معتبر نیست.', 422);
-        if ($start_time === false || (self::time_to_minutes($start_time) % 15) !== 0) return self::fail('invalid_start_time', 'ساعت شروع باید روی دقیقه‌های ۰۰، ۱۵، ۳۰ یا ۴۵ باشد.', 422);
-        if ($duration_minutes === false) return self::fail('invalid_duration', 'مدت رزرو یا ساعت پایان معتبر نیست؛ ساعت پایان باید روی دقیقه‌های ۰۰، ۱۵، ۳۰ یا ۴۵ باشد.', 422);
+        if ($start_time === false || (self::time_to_minutes($start_time) % 5) !== 0) return self::fail('invalid_start_time', 'ساعت شروع باید روی مضرب‌های ۵ دقیقه باشد.', 422);
+        if ($duration_minutes === false) return self::fail('invalid_duration', 'مدت رزرو یا ساعت پایان معتبر نیست؛ ساعت پایان باید روی مضرب‌های ۵ دقیقه باشد.', 422);
         if ($customer === '') return self::fail('missing_customer', 'نام مشتری الزامی است.', 422);
         if ($phone !== '' && !preg_match('/^[0-9+()\-\s]{5,25}$/', $phone)) return self::fail('invalid_phone', 'شماره تماس معتبر نیست.', 422);
         $start_clock = self::time_to_minutes($start_time);
@@ -3878,6 +3886,9 @@ public static function public_booking_map_route($request) {
         if (is_wp_error($product)) {
             return $product;
         }
+        // Sync and dashboard statistics must remain readable even when a
+        // gamenet has not configured its working hours yet. Endpoints that
+        // create bookings or calculate availability validate hours separately.
         $range = self::request_sync_range($request);
         if (is_wp_error($range)) {
             return $range;
@@ -3930,14 +3941,15 @@ public static function public_booking_map_route($request) {
         $exclude = self::request_booking_id($request);
         $variant = $var_data[$variation_id];
         $window = self::work_window_minutes($product_id, $variation_id);
+        if (is_wp_error($window)) return $window;
         $capacity = self::get_capacity($product_id, $variation_id, $var_data);
         $slots = array();
-        // Reservation starts are quarter-hour aligned. If business hours are
+        // Reservation starts are five-minute aligned. If business hours are
         // configured on another minute, expose only complete valid slots.
-        $first_slot = (int) (ceil($window['start'] / 15) * 15);
-        $last_slot_start = (int) (floor(($window['end'] - 15) / 15) * 15);
-        for ($minute = $first_slot; $minute <= $last_slot_start; $minute += 15) {
-            $slot_end = $minute + 15;
+        $first_slot = (int) (ceil($window['start'] / 5) * 5);
+        $last_slot_start = (int) (floor(($window['end'] - 5) / 5) * 5);
+        for ($minute = $first_slot; $minute <= $last_slot_start; $minute += 5) {
+            $slot_end = $minute + 5;
             $reserved = self::reservations_for_interval($product_id, $variation_id, $date, $minute, $slot_end, $exclude);
             if (is_wp_error($reserved)) return $reserved;
             $available = max(0, $capacity - (int) $reserved);
@@ -3965,6 +3977,10 @@ public static function public_booking_map_route($request) {
             $legacy_hours[] = array('hour' => $hour_index % 24, 'time' => self::minutes_to_time($hour_minute), 'capacity' => (int) $capacity, 'reserved' => (int) $reserved, 'available' => $available, 'bookable' => $available > 0 && !self::booking_disabled($product));
         }
         $availability_data = array(
+            // The Windows operator client gates five-minute slots on this
+            // explicit version field. Keep it in the root response and the
+            // nested availability object for both current and future clients.
+            'api_version' => self::VERSION,
             'product_id' => (int) $product_id, 'variation_id' => (int) $variation_id,
             'date' => $date, 'date_iso' => $date,
             'system_numbers' => isset($variant['system_numbers']) ? $variant['system_numbers'] : array(),
