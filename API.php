@@ -2799,10 +2799,21 @@ public static function public_booking_map_route($request) {
 
     private static function reservations_for_interval($product_id, $variation_id, $date, $start_minute, $end_minute, $exclude_booking_id = '') {
         static $manual_cache = array();
+        static $online_cache = array();
         $cache_key = absint($product_id);
         if (!array_key_exists($cache_key, $manual_cache)) $manual_cache[$cache_key] = self::get_manuals_authoritative($product_id);
         $manuals = $manual_cache[$cache_key];
         if (is_wp_error($manuals)) return $manuals;
+
+        // Five-minute availability exposes many more slices than the legacy
+        // quarter-hour grid. Fetch WooCommerce reservations once per product/date
+        // per request instead of repeating the same order query for every slice.
+        $online_key = $cache_key . '|' . (string) $date;
+        if (!array_key_exists($online_key, $online_cache)) {
+            $online_cache[$online_key] = self::online_bookings($product_id, $date, $date);
+        }
+        $online = $online_cache[$online_key];
+        if (is_wp_error($online)) return $online;
         $reserved_ids = array();
         foreach ($manuals as $record) {
             if (!isset($record['id']) || (string) $record['id'] === (string) $exclude_booking_id) continue;
@@ -2817,7 +2828,6 @@ public static function public_booking_map_route($request) {
         }
         $reserved = 0;
         foreach ($reserved_ids as $count) $reserved += $count;
-        $online = self::online_bookings($product_id, $date, $date);
         foreach ($online as $booking) {
             if (!self::online_booking_occupies_capacity($booking) || (int) $booking['variation_id'] !== (int) $variation_id) continue;
             $bs = isset($booking['start_minute']) ? (int) $booking['start_minute'] : self::time_to_minutes($booking['start_time']);
