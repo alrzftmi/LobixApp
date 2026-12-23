@@ -3169,12 +3169,14 @@ private static function get_order_operator_decision($order, $product_id) {
             $note = substr($note, 0, 500);
         }
 
-        $lock = self::lock_product($product_id);
-        if (is_wp_error($lock)) {
-            return $lock;
-        }
+       $lock = self::lock_product($product_id);
+if (is_wp_error($lock)) {
+    return $lock;
+}
 
-        try {
+$order_lock = null;
+
+try {{
             if (!function_exists('wc_get_order')) {
                 return self::fail('woocommerce_unavailable', 'سرویس سفارش ووکامرس در دسترس نیست.', 503);
             }
@@ -3353,18 +3355,19 @@ return self::ok(array(
     'order_status' => (string) $saved_order->get_status(),
 ));
 
-            return self::ok(array(
-                'order_id' => (int) $order_id,
-                'product_id' => (int) $product_id,
-                'operator_status' => $saved_decision,
-                'already_set' => false,
-                'booking_item_count' => (int) $booking_item_count,
-                'reserved_system_quantity' => (int) $reserved_system_quantity,
-                'decision_at' => $decision_at,
-                'decision_by' => (int) $user->ID,
-                'order_status' => (string) $saved_order->get_status(),
-            ));
-        } finally {
+   return self::ok(array(
+    'order_id' => (int) $order_id,
+    'product_id' => (int) $product_id,
+    'operator_status' => $saved_decision,
+    'already_set' => false,
+    'booking_item_count' => (int) $booking_item_count,
+    'reserved_system_quantity' => (int) $reserved_system_quantity,
+    'decision_at' => (string) ($saved_product_decision['decision_at'] ?? $decision_at),
+    'decision_by' => (int) ($saved_product_decision['decision_by'] ?? $user->ID),
+    'order_status' => (string) $saved_order->get_status(),
+));
+
+} finally {
     self::unlock_order_decision($order_lock);
     self::unlock_product($lock);
 }
