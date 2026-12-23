@@ -30,6 +30,7 @@ final class LBXOP_API {
     const ORDER_DECISION_AT_META    = '_lobix_operator_decision_at';
     const ORDER_DECISION_BY_META    = '_lobix_operator_decision_by';
     const ORDER_DECISION_NOTE_META  = '_lobix_operator_decision_note';
+    const ORDER_PRODUCT_DECISIONS_META = '_lobix_operator_product_decisions_v1';
     
     public static function boot() {
         add_action('rest_api_init', array(__CLASS__, 'register_routes'));
@@ -3019,7 +3020,7 @@ public static function public_booking_map_route($request) {
                     'phone' => (string) $order->get_billing_phone(),
                     'amount' => (float) $item->get_total(),
                     'status' => (string) $order->get_status(),
-                    'operator_status' => self::get_order_operator_decision($order),
+                    'operator_status' => self::get_order_operator_decision($order, $product_id),
                     'created_at' => $created ? $created->date('c') : '',
                 );
             }
@@ -3036,15 +3037,90 @@ public static function public_booking_map_route($request) {
      * Read the order-level operator decision.
      * Legacy online orders without this metadata remain pending for compatibility.
      */
-    private static function get_order_operator_decision($order) {
-        if (!$order instanceof WC_Order) {
-            return 'pending';
+   /**
+ * Returns the unique product IDs that contain valid booking line items.
+ */
+private static function get_order_booking_product_ids($order) {
+    $product_ids = array();
+
+    if (!$order instanceof WC_Order) {
+        return $product_ids;
+    }
+
+    foreach ($order->get_items('line_item') as $item) {
+        if (!$item instanceof WC_Order_Item_Product) {
+            continue;
         }
-        $decision = strtolower(trim((string) $order->get_meta(self::ORDER_DECISION_META, true)));
+
+        $date = self::clean_date(
+            (string) $item->get_meta('_lx_date_iso', true)
+        );
+
+        $time = self::clean_time(
+            (string) $item->get_meta('_lx_start_time', true)
+        );
+
+        if (!$date || $time === false) {
+            continue;
+        }
+
+        $product_id = (int) $item->get_product_id();
+
+        if ($product_id > 0) {
+            $product_ids[$product_id] = true;
+        }
+    }
+
+    return array_keys($product_ids);
+}
+
+/**
+ * Read the operator decision for one specific gamenet/product.
+ * Legacy order-level metadata is used only for single-gamenet orders.
+ */
+private static function get_order_operator_decision($order, $product_id) {
+    if (!$order instanceof WC_Order) {
+        return 'pending';
+    }
+
+    $product_id = absint($product_id);
+
+    if (!$product_id) {
+        return 'pending';
+    }
+
+    $decisions = $order->get_meta(
+        self::ORDER_PRODUCT_DECISIONS_META,
+        true
+    );
+
+    if (is_array($decisions) && isset($decisions[$product_id])) {
+        $decision = strtolower(trim(
+            (string) ($decisions[$product_id]['decision'] ?? 'pending')
+        ));
+
         return in_array($decision, array('pending', 'confirmed', 'rejected'), true)
             ? $decision
             : 'pending';
     }
+
+    // Do not allow old global decisions to affect mixed-gamenet orders.
+    $booking_product_ids = self::get_order_booking_product_ids($order);
+
+    if (count($booking_product_ids) === 1 &&
+        (int) $booking_product_ids[0] === $product_id) {
+
+        $legacy = strtolower(trim(
+            (string) $order->get_meta(self::ORDER_DECISION_META, true)
+        ));
+
+        if (in_array($legacy, array('pending', 'confirmed', 'rejected'), true)) {
+            return $legacy;
+        }
+    }
+
+    return 'pending';
+}
 
     /**
      * Rejected online orders remain visible in Sync/history but do not occupy
@@ -3107,7 +3183,18 @@ public static function public_booking_map_route($request) {
             if (!$order instanceof WC_Order) {
                 return self::fail('order_not_found', 'سفارش موردنظر پیدا نشد.', 404);
             }
+$order_lock = self::lock_order_decision($order_id);
 
+if (is_wp_error($order_lock)) {
+    return $order_lock;
+}
+
+// Reload the order after acquiring the shared order lock.
+$order = wc_get_order($order_id);
+
+if (!$order instanceof WC_Order) {
+    return self::fail('order_not_found', 'سفارش موردنظر پیدا نشد.', 404);
+}
             // Match the same order states that online_bookings() currently exposes.
             if (!in_array($order->get_status(), array('processing', 'completed', 'on-hold'), true)) {
                 return self::fail(
@@ -3143,16 +3230,7 @@ public static function public_booking_map_route($request) {
                 }
             }
 
-            // A single order-level decision must not let one gamenet owner decide
-            // reservations belonging to a different gamenet in the same order.
-            if (count($booking_product_ids) > 1) {
-                return self::fail(
-                    'mixed_gamenet_order',
-                    'این سفارش شامل رزرو چند گیمنت است؛ تصمیم یکپارچه سفارش برای آن امن نیست.',
-                    409,
-                    array('booking_product_ids' => array_map('absint', array_keys($booking_product_ids)))
-                );
-            }
+            
 
             if ($booking_item_count < 1) {
                 return self::fail(
@@ -3163,50 +3241,117 @@ public static function public_booking_map_route($request) {
                 );
             }
 
-            $current = self::get_order_operator_decision($order);
+           $current = self::get_order_operator_decision($order, $product_id);
 
-            // Repeating the same decision is safe; reversing a final decision is not.
-            if ($current === $decision) {
-                return self::ok(array(
-                    'order_id' => (int) $order_id,
-                    'product_id' => (int) $product_id,
-                    'operator_status' => $current,
-                    'already_set' => true,
-                    'booking_item_count' => (int) $booking_item_count,
-                    'reserved_system_quantity' => (int) $reserved_system_quantity,
-                    'order_status' => (string) $order->get_status(),
-                    'decision_at' => (string) $order->get_meta(self::ORDER_DECISION_AT_META, true),
-                    'decision_by' => (int) $order->get_meta(self::ORDER_DECISION_BY_META, true),
-                ));
-            }
+// Read existing per-product decisions.
+$decisions = $order->get_meta(
+    self::ORDER_PRODUCT_DECISIONS_META,
+    true
+);
 
-            if ($current !== 'pending') {
-                return self::fail(
-                    'decision_already_final',
-                    'این سفارش قبلاً تأیید یا رد شده و تغییر تصمیم آن مجاز نیست.',
-                    409,
-                    array('operator_status' => $current)
-                );
-            }
+if (!is_array($decisions)) {
+    $decisions = array();
+}
 
-            $decision_at = self::now()->format('c');
-            $order->update_meta_data(self::ORDER_DECISION_META, $decision);
-            $order->update_meta_data(self::ORDER_DECISION_AT_META, $decision_at);
-            $order->update_meta_data(self::ORDER_DECISION_BY_META, (int) $user->ID);
-            if ($note !== '') {
-                $order->update_meta_data(self::ORDER_DECISION_NOTE_META, $note);
-            } else {
-                $order->delete_meta_data(self::ORDER_DECISION_NOTE_META);
-            }
+$product_key = (string) absint($product_id);
 
-            $order->save();
+// Repeating the same decision is safe.
+if ($current === $decision) {
+    $existing = isset($decisions[$product_key]) && is_array($decisions[$product_key])
+        ? $decisions[$product_key]
+        : array();
 
-            // Verify persistence before reporting success to the Windows client.
-            $saved_order = wc_get_order($order_id);
-            $saved_decision = self::get_order_operator_decision($saved_order);
-            if ($saved_decision !== $decision) {
-                return self::fail('decision_save_failed', 'ذخیره تصمیم اپراتور در سفارش تأیید نشد.', 500);
-            }
+    return self::ok(array(
+        'order_id' => (int) $order_id,
+        'product_id' => (int) $product_id,
+        'operator_status' => $current,
+        'already_set' => true,
+        'booking_item_count' => (int) $booking_item_count,
+        'reserved_system_quantity' => (int) $reserved_system_quantity,
+        'order_status' => (string) $order->get_status(),
+        'decision_at' => (string) ($existing['decision_at'] ?? ''),
+        'decision_by' => (int) ($existing['decision_by'] ?? 0),
+    ));
+}
+
+// A final decision cannot be reversed.
+if ($current !== 'pending') {
+    return self::fail(
+        'decision_already_final',
+        'رزروهای این گیمنت قبلاً تأیید یا رد شده‌اند و تغییر تصمیم آن مجاز نیست.',
+        409,
+        array('operator_status' => $current)
+    );
+}
+
+$decision_at = self::now()->format('c');
+
+// Save this gamenet's decision independently.
+$decisions[$product_key] = array(
+    'decision' => $decision,
+    'decision_at' => $decision_at,
+    'decision_by' => (int) $user->ID,
+    'decision_note' => $note,
+);
+
+$order->update_meta_data(
+    self::ORDER_PRODUCT_DECISIONS_META,
+    $decisions
+);
+
+// Keep old metadata compatible with legacy single-gamenet orders.
+if (count($booking_product_ids) === 1) {
+    $order->update_meta_data(self::ORDER_DECISION_META, $decision);
+    $order->update_meta_data(self::ORDER_DECISION_AT_META, $decision_at);
+    $order->update_meta_data(self::ORDER_DECISION_BY_META, (int) $user->ID);
+
+    if ($note !== '') {
+        $order->update_meta_data(self::ORDER_DECISION_NOTE_META, $note);
+    } else {
+        $order->delete_meta_data(self::ORDER_DECISION_NOTE_META);
+    }
+}
+
+$order->save();
+
+// Verify the saved decision for this specific gamenet.
+$saved_order = wc_get_order($order_id);
+
+$saved_decision = self::get_order_operator_decision(
+    $saved_order,
+    $product_id
+);
+
+if ($saved_decision !== $decision) {
+    return self::fail(
+        'decision_save_failed',
+        'ذخیره تصمیم اپراتور در سفارش تأیید نشد.',
+        500
+    );
+}
+
+$saved_decisions = $saved_order->get_meta(
+    self::ORDER_PRODUCT_DECISIONS_META,
+    true
+);
+
+$saved_product_decision = is_array($saved_decisions) &&
+    isset($saved_decisions[$product_key]) &&
+    is_array($saved_decisions[$product_key])
+        ? $saved_decisions[$product_key]
+        : array();
+
+return self::ok(array(
+    'order_id' => (int) $order_id,
+    'product_id' => (int) $product_id,
+    'operator_status' => $saved_decision,
+    'already_set' => false,
+    'booking_item_count' => (int) $booking_item_count,
+    'reserved_system_quantity' => (int) $reserved_system_quantity,
+    'decision_at' => (string) ($saved_product_decision['decision_at'] ?? $decision_at),
+    'decision_by' => (int) ($saved_product_decision['decision_by'] ?? $user->ID),
+    'order_status' => (string) $saved_order->get_status(),
+));
 
             return self::ok(array(
                 'order_id' => (int) $order_id,
@@ -3220,8 +3365,9 @@ public static function public_booking_map_route($request) {
                 'order_status' => (string) $saved_order->get_status(),
             ));
         } finally {
-            self::unlock_product($lock);
-        }
+    self::unlock_order_decision($order_lock);
+    self::unlock_product($lock);
+}
     }
 
     /* ---------------------------------------------------------------------
@@ -3318,6 +3464,41 @@ public static function public_booking_map_route($request) {
         global $wpdb;
         $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', (string) $lock_name));
     }
+    /**
+ * Locks the complete WooCommerce order while its product decisions are updated.
+ * This prevents two different gamenets from overwriting each other's metadata.
+ */
+private static function lock_order_decision($order_id) {
+    global $wpdb;
+
+    $name = 'lbxop_ord_' . substr(md5((string) absint($order_id)), 0, 32);
+
+    $result = $wpdb->get_var(
+        $wpdb->prepare('SELECT GET_LOCK(%s, %d)', $name, self::LOCK_TTL)
+    );
+
+    if ((string) $result !== '1') {
+        return self::fail(
+            'order_decision_locked',
+            'تصمیم‌گیری برای این سفارش در حال انجام است؛ چند لحظه دیگر دوباره تلاش کنید.',
+            409
+        );
+    }
+
+    return $name;
+}
+
+private static function unlock_order_decision($lock_name) {
+    if (!$lock_name || is_wp_error($lock_name)) {
+        return;
+    }
+
+    global $wpdb;
+
+    $wpdb->get_var(
+        $wpdb->prepare('SELECT RELEASE_LOCK(%s)', (string) $lock_name)
+    );
+}
 
     private static function quantity_map_from_normalized($normalized) {
         $map = array();
@@ -3417,10 +3598,13 @@ public static function public_booking_map_route($request) {
         $normalized = $normalized_result['normalized'];
 
         $lock = self::lock_product($product_id);
-        if (is_wp_error($lock)) {
-            return $lock;
-        }
-        try {
+if (is_wp_error($lock)) {
+    return $lock;
+}
+
+$order_lock = null;
+
+try {
             // An idempotent replay can arrive while another request was waiting for the lock.
             $replay = self::idempotency_replay_or_error($user->ID, $key, $payload_hash);
             if ($replay !== false) {
