@@ -3176,7 +3176,7 @@ if (is_wp_error($lock)) {
 
 $order_lock = null;
 
-try {{
+try {
             if (!function_exists('wc_get_order')) {
                 return self::fail('woocommerce_unavailable', 'سرویس سفارش ووکامرس در دسترس نیست.', 503);
             }
@@ -3343,19 +3343,9 @@ $saved_product_decision = is_array($saved_decisions) &&
         ? $saved_decisions[$product_key]
         : array();
 
-return self::ok(array(
-    'order_id' => (int) $order_id,
-    'product_id' => (int) $product_id,
-    'operator_status' => $saved_decision,
-    'already_set' => false,
-    'booking_item_count' => (int) $booking_item_count,
-    'reserved_system_quantity' => (int) $reserved_system_quantity,
-    'decision_at' => (string) ($saved_product_decision['decision_at'] ?? $decision_at),
-    'decision_by' => (int) ($saved_product_decision['decision_by'] ?? $user->ID),
-    'order_status' => (string) $saved_order->get_status(),
-));
 
-   return self::ok(array(
+
+return self::ok(array(
     'order_id' => (int) $order_id,
     'product_id' => (int) $product_id,
     'operator_status' => $saved_decision,
