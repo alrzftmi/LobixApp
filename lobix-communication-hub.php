@@ -2,7 +2,7 @@
 /**
  * Plugin Name: LOBIX Communication Hub API
  * Description: زیرساخت ارتباط نرم‌افزارهای اپراتوری لابیکس؛ پیام‌ها، اعلان‌ها، بروزرسانی‌ها و پشتیبانی.
- * Version: 1.2.0
+ * Version: 1.3.0
  * Author: LOBIX
  */
 
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
 if (!class_exists('LOBIX_Communication_Hub_API')) {
 final class LOBIX_Communication_Hub_API {
     const NS = 'lobix/communication/v1';
-    const VERSION = '1.2.0';
+    const VERSION = '1.3.0';
     const SESSION_META_PREFIX = '_lbxop_session_';
     const LEGACY_SELECTOR_META = '_lbxop_token_selector';
     const LEGACY_HASH_META = '_lbxop_token_hash';
@@ -175,9 +175,25 @@ final class LOBIX_Communication_Hub_API {
             'callback' => array(__CLASS__, 'client_heartbeat'),
             'permission_callback' => $public,
         ));
+        // Backward-compatible alias used by the current WPF client.
+        register_rest_route(self::NS, '/heartbeat', array(
+            'methods' => WP_REST_Server::CREATABLE,
+            'callback' => array(__CLASS__, 'client_heartbeat'),
+            'permission_callback' => $public,
+        ));
         register_rest_route(self::NS, '/updates/check', array(
             'methods' => WP_REST_Server::READABLE,
             'callback' => array(__CLASS__, 'check_update'),
+            'permission_callback' => $public,
+        ));
+        register_rest_route(self::NS, '/updates/releases', array(
+            'methods' => WP_REST_Server::READABLE,
+            'callback' => array(__CLASS__, 'get_releases'),
+            'permission_callback' => $public,
+        ));
+        register_rest_route(self::NS, '/devices', array(
+            'methods' => WP_REST_Server::READABLE,
+            'callback' => array(__CLASS__, 'get_devices'),
             'permission_callback' => $public,
         ));
         register_rest_route(self::NS, '/tickets', array(
@@ -643,6 +659,94 @@ final class LOBIX_Communication_Hub_API {
             'current_version' => $current,
             'release' => $release,
             'server_time' => current_time('c'),
+        ));
+    }
+
+    /**
+     * Return published releases for the authenticated operator's own gamenet.
+     * The client may use this endpoint for release history; update decisions
+     * are still made by check_update().
+     */
+    public static function get_releases($request) {
+        global $wpdb;
+        $user = self::authenticate($request);
+        if (is_wp_error($user)) return $user;
+
+        $product_id = self::request_product_id($request);
+        $access = self::product_access($user, $product_id);
+        if (is_wp_error($access)) return $access;
+
+        $channel = sanitize_key((string) $request->get_param('channel'));
+        if (!in_array($channel, array('stable', 'beta'), true)) $channel = 'stable';
+
+        $table = self::table('comm_releases');
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT id, version, channel, mandatory, min_version, title, release_notes,
+                    download_url, sha256, file_size, rollout_percent, published_at
+             FROM {$table}
+             WHERE channel = %s AND status = 'published'
+             ORDER BY published_at DESC, id DESC
+             LIMIT 100",
+            $channel
+        ), ARRAY_A);
+
+        $releases = array();
+        foreach ($rows as $row) {
+            $releases[] = array(
+                'id' => (int) $row['id'],
+                'version' => (string) $row['version'],
+                'channel' => (string) $row['channel'],
+                'mandatory' => (bool) $row['mandatory'],
+                'min_version' => (string) $row['min_version'],
+                'title' => (string) $row['title'],
+                'release_notes' => (string) $row['release_notes'],
+                'download_url' => (string) $row['download_url'],
+                'sha256' => (string) $row['sha256'],
+                'file_size' => (int) $row['file_size'],
+                'rollout_percent' => (int) $row['rollout_percent'],
+                'published_at' => (string) $row['published_at'],
+            );
+        }
+
+        return self::response(array(
+            'releases' => $releases,
+            'count' => count($releases),
+            'channel' => $channel,
+        ));
+    }
+
+    /**
+     * Return only devices belonging to the authenticated operator's gamenet.
+     */
+    public static function get_devices($request) {
+        global $wpdb;
+        $user = self::authenticate($request);
+        if (is_wp_error($user)) return $user;
+
+        $product_id = self::request_product_id($request);
+        $access = self::product_access($user, $product_id);
+        if (is_wp_error($access)) return $access;
+
+        $table = self::table('comm_clients');
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT id, product_id, device_id, app_version, channel, os_version, last_seen, created_at
+             FROM {$table}
+             WHERE product_id = %d
+             ORDER BY last_seen DESC
+             LIMIT 300",
+            $product_id
+        ), ARRAY_A);
+
+        foreach ($rows as &$row) {
+            $row['id'] = (int) $row['id'];
+            $row['product_id'] = (int) $row['product_id'];
+        }
+        unset($row);
+
+        return self::response(array(
+            'devices' => $rows,
+            'count' => count($rows),
+            'product_id' => $product_id,
         ));
     }
 
