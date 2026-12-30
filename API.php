@@ -4160,6 +4160,600 @@ try {
         return self::ok(array_merge($availability_data, array('availability' => $availability_data)));
     }
 }
+/**
+ * LOBIX Operator API - Communication Hub Extension
+ * Add this block at the very end of API.php.
+ *
+ * Requires the LOBIX Communication Hub plugin to remain active.
+ */
 
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+if (!class_exists('LBXOP_Communication_Extension')) {
+
+final class LBXOP_Communication_Extension {
+
+    const NS = 'lobix/operator/v2';
+
+    private static function table($name) {
+        global $wpdb;
+        return $wpdb->prefix . 'lobix_' . $name;
+    }
+
+    public static function boot() {
+        add_action('rest_api_init', array(__CLASS__, 'register_routes'), 20);
+    }
+
+    public static function register_routes() {
+
+        $public = '__return_true';
+
+        // Messages
+        register_rest_route(self::NS, '/communication/messages', array(
+            'methods' => WP_REST_Server::READABLE,
+            'callback' => array(__CLASS__, 'get_messages'),
+            'permission_callback' => $public,
+        ));
+
+        register_rest_route(self::NS, '/communication/messages/(?P<id>\d+)/read', array(
+            'methods' => WP_REST_Server::CREATABLE,
+            'callback' => array(__CLASS__, 'mark_message_read'),
+            'permission_callback' => $public,
+        ));
+
+        register_rest_route(self::NS, '/communication/messages/(?P<id>\d+)/event', array(
+            'methods' => WP_REST_Server::CREATABLE,
+            'callback' => array(__CLASS__, 'message_event'),
+            'permission_callback' => $public,
+        ));
+
+        // Tickets
+        register_rest_route(self::NS, '/communication/tickets', array(
+            array(
+                'methods' => WP_REST_Server::READABLE,
+                'callback' => array(__CLASS__, 'get_tickets'),
+                'permission_callback' => $public,
+            ),
+            array(
+                'methods' => WP_REST_Server::CREATABLE,
+                'callback' => array(__CLASS__, 'create_ticket'),
+                'permission_callback' => $public,
+            ),
+        ));
+
+        register_rest_route(self::NS, '/communication/tickets/(?P<id>\d+)/replies', array(
+            'methods' => WP_REST_Server::CREATABLE,
+            'callback' => array(__CLASS__, 'reply_ticket'),
+            'permission_callback' => $public,
+        ));
+
+        // Client heartbeat
+        register_rest_route(self::NS, '/communication/heartbeat', array(
+            'methods' => WP_REST_Server::CREATABLE,
+            'callback' => array(__CLASS__, 'client_heartbeat'),
+            'permission_callback' => $public,
+        ));
+
+        // Update check
+        register_rest_route(self::NS, '/communication/updates/check', array(
+            'methods' => WP_REST_Server::READABLE,
+            'callback' => array(__CLASS__, 'check_update'),
+            'permission_callback' => $public,
+        ));
+
+        // Published release history
+        register_rest_route(self::NS, '/communication/updates/releases', array(
+            'methods' => WP_REST_Server::READABLE,
+            'callback' => array(__CLASS__, 'get_releases'),
+            'permission_callback' => $public,
+        ));
+
+        // Connected application clients
+        register_rest_route(self::NS, '/communication/devices', array(
+            'methods' => WP_REST_Server::READABLE,
+            'callback' => array(__CLASS__, 'get_clients'),
+            'permission_callback' => $public,
+        ));
+    }
+
+    private static function hub_available() {
+        return class_exists('LOBIX_Communication_Hub_API');
+    }
+
+    private static function hub_error() {
+        return new WP_Error(
+            'communication_hub_unavailable',
+            'افزونه مرکز ارتباطات لابیکس فعال نیست.',
+            array('status' => 503)
+        );
+    }
+
+    private static function delegate($method, $request) {
+        if (!self::hub_available()) {
+            return self::hub_error();
+        }
+
+        if (!is_callable(array('LOBIX_Communication_Hub_API', $method))) {
+            return new WP_Error(
+                'communication_method_unavailable',
+                'متد موردنیاز مرکز ارتباطات در نسخه نصب‌شده وجود ندارد.',
+                array('status' => 501)
+            );
+        }
+
+        return call_user_func(
+            array('LOBIX_Communication_Hub_API', $method),
+            $request
+        );
+    }
+
+    private static function bearer_token($request) {
+        $header = $request->get_header('authorization');
+
+        if (!$header && isset($_SERVER['HTTP_AUTHORIZATION'])) {
+            $header = wp_unslash($_SERVER['HTTP_AUTHORIZATION']);
+        }
+
+        if (!$header && isset($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) {
+            $header = wp_unslash($_SERVER['REDIRECT_HTTP_AUTHORIZATION']);
+        }
+
+        if (
+            !is_string($header) ||
+            !preg_match('/^Bearer\s+(.+)$/i', trim($header), $matches)
+        ) {
+            return false;
+        }
+
+        return trim($matches[1]);
+    }
+
+    /**
+     * Authenticate against the same device sessions used by Operator API.
+     */
+    private static function authenticate($request) {
+
+        $token = self::bearer_token($request);
+
+        if (!$token || strpos($token, '.') === false) {
+            return new WP_Error(
+                'unauthorized',
+                'توکن معتبر نیست یا ارسال نشده است.',
+                array('status' => 401)
+            );
+        }
+
+        $parts = explode('.', $token, 2);
+
+        $selector = sanitize_text_field($parts[0]);
+        $secret = (string) $parts[1];
+
+        if (
+            !preg_match('/^[a-f0-9]{24}$/', $selector) ||
+            $secret === ''
+        ) {
+            return new WP_Error(
+                'unauthorized',
+                'ساختار توکن معتبر نیست.',
+                array('status' => 401)
+            );
+        }
+
+        $session_key = '_lbxop_session_' . $selector;
+
+        $users = get_users(array(
+            'meta_key' => $session_key,
+            'number' => 2,
+            'count_total' => false,
+            'fields' => 'all',
+        ));
+
+        if (
+            count($users) === 1 &&
+            $users[0] instanceof WP_User
+        ) {
+            $user = $users[0];
+
+            $session = get_user_meta(
+                $user->ID,
+                $session_key,
+                true
+            );
+
+            if (
+                !is_array($session) ||
+                empty($session['token_hash']) ||
+                empty($session['expires_at']) ||
+                (int) $session['expires_at'] < time() ||
+                !hash_equals(
+                    (string) $session['token_hash'],
+                    hash('sha256', $secret)
+                )
+            ) {
+                return new WP_Error(
+                    'unauthorized',
+                    'نشست دستگاه معتبر نیست یا منقضی شده است.',
+                    array('status' => 401)
+                );
+            }
+
+            if (
+                !user_can($user, 'manage_options') &&
+                !in_array('lobix_gamenet_owner', (array) $user->roles, true)
+            ) {
+                return new WP_Error(
+                    'forbidden',
+                    'این حساب دسترسی اپراتور ندارد.',
+                    array('status' => 403)
+                );
+            }
+
+            $session['last_seen'] = time();
+            update_user_meta($user->ID, $session_key, $session);
+
+            return $user;
+        }
+
+        // Legacy token compatibility
+        $legacy_users = get_users(array(
+            'meta_key' => '_lbxop_token_selector',
+            'meta_value' => $selector,
+            'number' => 2,
+            'count_total' => false,
+            'fields' => 'all',
+        ));
+
+        if (
+            count($legacy_users) !== 1 ||
+            !$legacy_users[0] instanceof WP_User
+        ) {
+            return new WP_Error(
+                'unauthorized',
+                'توکن معتبر نیست یا منقضی شده است.',
+                array('status' => 401)
+            );
+        }
+
+        $user = $legacy_users[0];
+
+        $expires = (int) get_user_meta(
+            $user->ID,
+            '_lbxop_token_expires',
+            true
+        );
+
+        $hash = (string) get_user_meta(
+            $user->ID,
+            '_lbxop_token_hash',
+            true
+        );
+
+        if (
+            $expires < time() ||
+            $hash === '' ||
+            !hash_equals($hash, hash('sha256', $secret))
+        ) {
+            return new WP_Error(
+                'unauthorized',
+                'توکن معتبر نیست یا منقضی شده است.',
+                array('status' => 401)
+            );
+        }
+
+        if (
+            !user_can($user, 'manage_options') &&
+            !in_array('lobix_gamenet_owner', (array) $user->roles, true)
+        ) {
+            return new WP_Error(
+                'forbidden',
+                'این حساب دسترسی اپراتور ندارد.',
+                array('status' => 403)
+            );
+        }
+
+        return $user;
+    }
+
+    private static function product_access($user, $product_id) {
+
+        $product_id = absint($product_id);
+
+        if (
+            !$product_id ||
+            get_post_type($product_id) !== 'product'
+        ) {
+            return new WP_Error(
+                'invalid_gamenet',
+                'شناسه گیم‌نت معتبر نیست.',
+                array('status' => 422)
+            );
+        }
+
+        if (user_can($user, 'manage_options')) {
+            return true;
+        }
+
+        $owner_id = (int) get_post_meta(
+            $product_id,
+            '_lobix_gamenet_owner_user_id',
+            true
+        );
+
+        if ($owner_id !== (int) $user->ID) {
+            return new WP_Error(
+                'forbidden_gamenet',
+                'به این گیم‌نت دسترسی ندارید.',
+                array('status' => 403)
+            );
+        }
+
+        return true;
+    }
+
+    private static function validate_product($request) {
+
+        $user = self::authenticate($request);
+
+        if (is_wp_error($user)) {
+            return $user;
+        }
+
+        $product_id = absint($request->get_param('product_id'));
+
+        $access = self::product_access($user, $product_id);
+
+        if (is_wp_error($access)) {
+            return $access;
+        }
+
+        return array(
+            'user' => $user,
+            'product_id' => $product_id,
+        );
+    }
+
+    // ---------------------------------------------------------
+    // Messages
+    // ---------------------------------------------------------
+
+    public static function get_messages($request) {
+        $valid = self::validate_product($request);
+
+        if (is_wp_error($valid)) {
+            return $valid;
+        }
+
+        return self::delegate('get_messages', $request);
+    }
+
+    public static function mark_message_read($request) {
+        $valid = self::validate_product($request);
+
+        if (is_wp_error($valid)) {
+            return $valid;
+        }
+
+        return self::delegate('mark_message_read', $request);
+    }
+
+    public static function message_event($request) {
+        $valid = self::validate_product($request);
+
+        if (is_wp_error($valid)) {
+            return $valid;
+        }
+
+        return self::delegate('message_event', $request);
+    }
+
+    // ---------------------------------------------------------
+    // Tickets
+    // ---------------------------------------------------------
+
+    public static function get_tickets($request) {
+        $valid = self::validate_product($request);
+
+        if (is_wp_error($valid)) {
+            return $valid;
+        }
+
+        return self::delegate('get_tickets', $request);
+    }
+
+    public static function create_ticket($request) {
+        $valid = self::validate_product($request);
+
+        if (is_wp_error($valid)) {
+            return $valid;
+        }
+
+        return self::delegate('create_ticket', $request);
+    }
+
+    public static function reply_ticket($request) {
+        $valid = self::validate_product($request);
+
+        if (is_wp_error($valid)) {
+            return $valid;
+        }
+
+        return self::delegate('reply_ticket', $request);
+    }
+
+    // ---------------------------------------------------------
+    // Heartbeat
+    // ---------------------------------------------------------
+
+    public static function client_heartbeat($request) {
+        $valid = self::validate_product($request);
+
+        if (is_wp_error($valid)) {
+            return $valid;
+        }
+
+        return self::delegate('client_heartbeat', $request);
+    }
+
+    // ---------------------------------------------------------
+    // Update check
+    // ---------------------------------------------------------
+
+    public static function check_update($request) {
+        $valid = self::validate_product($request);
+
+        if (is_wp_error($valid)) {
+            return $valid;
+        }
+
+        return self::delegate('check_update', $request);
+    }
+
+    // ---------------------------------------------------------
+    // Release history
+    // ---------------------------------------------------------
+
+    public static function get_releases($request) {
+
+        global $wpdb;
+
+        $valid = self::validate_product($request);
+
+        if (is_wp_error($valid)) {
+            return $valid;
+        }
+
+        $channel = sanitize_key(
+            (string) $request->get_param('channel')
+        );
+
+        if (!in_array($channel, array('stable', 'beta'), true)) {
+            $channel = 'stable';
+        }
+
+        $limit = absint($request->get_param('limit'));
+
+        if ($limit < 1) {
+            $limit = 50;
+        }
+
+        $limit = min(100, $limit);
+
+        $table = self::table('comm_releases');
+
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT id, version, channel, mandatory, min_version,
+                        title, release_notes, download_url, sha256,
+                        file_size, status, rollout_percent, published_at
+                 FROM {$table}
+                 WHERE channel = %s
+                   AND status = 'published'
+                 ORDER BY published_at DESC, id DESC
+                 LIMIT %d",
+                $channel,
+                $limit
+            ),
+            ARRAY_A
+        );
+
+        if (!is_array($rows)) {
+            return new WP_Error(
+                'database_error',
+                'دریافت تاریخچه نسخه‌ها انجام نشد.',
+                array('status' => 500)
+            );
+        }
+
+        foreach ($rows as &$row) {
+            $row['id'] = (int) $row['id'];
+            $row['mandatory'] = (bool) $row['mandatory'];
+            $row['file_size'] = (int) $row['file_size'];
+            $row['rollout_percent'] = (int) $row['rollout_percent'];
+        }
+
+        unset($row);
+
+        return new WP_REST_Response(array(
+            'success' => true,
+            'releases' => $rows,
+            'count' => count($rows),
+            'channel' => $channel,
+            'server_time' => current_time('c'),
+        ), 200);
+    }
+
+    // ---------------------------------------------------------
+    // Connected application clients
+    // ---------------------------------------------------------
+
+    public static function get_clients($request) {
+
+        global $wpdb;
+
+        $valid = self::validate_product($request);
+
+        if (is_wp_error($valid)) {
+            return $valid;
+        }
+
+        $product_id = (int) $valid['product_id'];
+
+        $table = self::table('comm_clients');
+
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT device_id, app_version, channel, os_version,
+                        last_seen, created_at
+                 FROM {$table}
+                 WHERE product_id = %d
+                 ORDER BY last_seen DESC
+                 LIMIT 100",
+                $product_id
+            ),
+            ARRAY_A
+        );
+
+        if (!is_array($rows)) {
+            return new WP_Error(
+                'database_error',
+                'دریافت فهرست دستگاه‌ها انجام نشد.',
+                array('status' => 500)
+            );
+        }
+
+        $now = current_time('timestamp');
+
+        foreach ($rows as &$row) {
+
+            $last_seen = strtotime(
+                $row['last_seen'] . ' ' . get_option('timezone_string')
+            );
+
+            if (!$last_seen) {
+                $last_seen = strtotime($row['last_seen']);
+            }
+
+            $row['is_online'] = $last_seen
+                ? ($now - $last_seen <= 180)
+                : false;
+        }
+
+        unset($row);
+
+        return new WP_REST_Response(array(
+            'success' => true,
+            'devices' => $rows,
+            'count' => count($rows),
+            'product_id' => $product_id,
+            'server_time' => current_time('c'),
+        ), 200);
+    }
+}
+
+LBXOP_Communication_Extension::boot();
+
+}
 LBXOP_API::boot();
 }
