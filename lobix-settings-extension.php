@@ -56,6 +56,31 @@ final class LOBIX_Settings_API_Extension {
                 'permission_callback' => array(__CLASS__, 'authorize_request'),
             ),
         ));
+
+        register_rest_route(self::NS, '/settings/systems', array(
+            array(
+                'methods' => WP_REST_Server::READABLE,
+                'callback' => array(__CLASS__, 'get_systems'),
+                'permission_callback' => array(__CLASS__, 'authorize_request'),
+            ),
+            array(
+                'methods' => WP_REST_Server::CREATABLE,
+                'callback' => array(__CLASS__, 'save_systems'),
+                'permission_callback' => array(__CLASS__, 'authorize_request'),
+            ),
+        ));
+
+        register_rest_route(self::NS, '/settings/systems/variations/create', array(
+            'methods' => WP_REST_Server::CREATABLE,
+            'callback' => array(__CLASS__, 'create_system_variation'),
+            'permission_callback' => array(__CLASS__, 'authorize_request'),
+        ));
+
+        register_rest_route(self::NS, '/settings/systems/games/create', array(
+            'methods' => WP_REST_Server::CREATABLE,
+            'callback' => array(__CLASS__, 'create_game'),
+            'permission_callback' => array(__CLASS__, 'authorize_request'),
+        ));
     }
 
     private static function response_error($code, $message, $status = 400, $extra = array()) {
@@ -317,6 +342,456 @@ final class LOBIX_Settings_API_Extension {
         update_post_meta($product->get_id(), self::CLOSURES_META, $filtered);
         clean_post_cache($product->get_id());
         return self::json_ok(array('deleted' => true, 'closures' => $filtered));
+    }
+
+    private static function require_system_catalog() {
+        if (!function_exists('wc_get_product') ||
+            !class_exists('WC_Product_Variation') ||
+            !class_exists('LOBIX_Game_Systems_Manager')) {
+            return self::response_error(
+                'systems_plugin_unavailable',
+                'افزونه مدیریت بازی‌ها و سیستم‌های لابیکس یا ووکامرس فعال نیست.',
+                503
+            );
+        }
+        return true;
+    }
+
+    private static function normalize_attribute_key($value) {
+        $key = sanitize_title((string) $value);
+        if (strpos($key, 'attribute_') === 0) {
+            $key = substr($key, 10);
+        }
+        return $key;
+    }
+
+    private static function normalize_system_names($raw_names) {
+        if (!is_array($raw_names)) {
+            return self::response_error('invalid_system_names', 'فهرست نام سیستم‌ها معتبر نیست.', 422);
+        }
+
+        $names = array();
+        $seen = array();
+        foreach ($raw_names as $raw_name) {
+            if (!is_scalar($raw_name)) {
+                return self::response_error('invalid_system_name', 'نام یکی از سیستم‌ها معتبر نیست.', 422);
+            }
+            $name = sanitize_text_field(trim((string) $raw_name));
+            if ($name === '') {
+                return self::response_error('empty_system_name', 'نام سیستم نمی‌تواند خالی باشد.', 422);
+            }
+            if (function_exists('mb_substr')) {
+                $name = mb_substr($name, 0, 64);
+                $key = mb_strtolower($name, 'UTF-8');
+            } else {
+                $name = substr($name, 0, 64);
+                $key = strtolower($name);
+            }
+            if (isset($seen[$key])) {
+                return self::response_error('duplicate_system_name', 'نام سیستم‌ها نباید تکراری باشند.', 422);
+            }
+            $seen[$key] = true;
+            $names[] = $name;
+            if (count($names) > 100) {
+                return self::response_error('too_many_systems', 'تعداد سیستم‌ها نمی‌تواند بیشتر از ۱۰۰ باشد.', 422);
+            }
+        }
+        return $names;
+    }
+
+    private static function normalize_product_game_ids($product_id, $raw_ids) {
+        if (!is_array($raw_ids)) {
+            return self::response_error('invalid_game_ids', 'فهرست بازی‌های انتخاب‌شده معتبر نیست.', 422);
+        }
+
+        $allowed = get_post_meta($product_id, '_lobix_product_games_v2', true);
+        $allowed = is_array($allowed) ? array_map('absint', $allowed) : array();
+        $ids = array();
+        foreach ($raw_ids as $raw_id) {
+            $id = absint($raw_id);
+            if (!$id) continue;
+            if (!in_array($id, $allowed, true) ||
+                get_post_type($id) !== 'lobix_game' ||
+                get_post_status($id) !== 'publish') {
+                return self::response_error('game_not_available', 'یکی از بازی‌ها به فهرست بازی‌های این گیمنت تعلق ندارد.', 422);
+            }
+            $ids[] = $id;
+        }
+        return array_values(array_unique($ids));
+    }
+
+    /**
+     * Adds a value to the selected WooCommerce product attribute and returns
+     * the value expected by WC_Product_Variation::set_attributes().
+     */
+    private static function ensure_product_attribute_value($product, $attribute_key, $value) {
+        $key = self::normalize_attribute_key($attribute_key);
+        $attributes = $product->get_attributes();
+
+        if ($key === '' || !isset($attributes[$key]) ||
+            !$attributes[$key] instanceof WC_Product_Attribute) {
+            return self::response_error('invalid_attribute', 'ویژگی انتخاب‌شده متعلق به این گیمنت نیست.', 422);
+        }
+
+        $attribute = $attributes[$key];
+        if ($attribute->is_taxonomy()) {
+            $taxonomy = $attribute->get_name();
+            if (!taxonomy_exists($taxonomy)) {
+                return self::response_error('invalid_attribute_taxonomy', 'ساختار ویژگی ووکامرس معتبر نیست.', 422);
+            }
+
+            $term = get_term_by('name', $value, $taxonomy);
+            if (!$term) {
+                $term = get_term_by('slug', sanitize_title($value), $taxonomy);
+            }
+            if (!$term) {
+                $inserted = wp_insert_term($value, $taxonomy);
+                if (is_wp_error($inserted)) {
+                    if ($inserted->get_error_code() === 'term_exists') {
+                        $term_id = absint($inserted->get_error_data());
+                        $term = $term_id ? get_term($term_id, $taxonomy) : null;
+                    }
+                    if (!$term) {
+                        return self::response_error('attribute_term_create_failed', 'مقدار جدید ویژگی ووکامرس ساخته نشد.', 500);
+                    }
+                } else {
+                    $term = get_term(absint($inserted['term_id']), $taxonomy);
+                }
+            }
+            if (!$term || is_wp_error($term)) {
+                return self::response_error('attribute_term_invalid', 'مقدار ویژگی ووکامرس معتبر نیست.', 422);
+            }
+
+            $options = array_map('absint', (array) $attribute->get_options());
+            if (!in_array((int) $term->term_id, $options, true)) {
+                $options[] = (int) $term->term_id;
+                $attribute->set_options(array_values(array_unique($options)));
+                $attributes[$key] = $attribute;
+                $product->set_attributes($attributes);
+                $product->save();
+            }
+            return (string) $term->slug;
+        }
+
+        $options = array_map('strval', (array) $attribute->get_options());
+        if (!in_array((string) $value, $options, true)) {
+            $options[] = (string) $value;
+            $attribute->set_options(array_values(array_unique($options)));
+            $attributes[$key] = $attribute;
+            $product->set_attributes($attributes);
+            $product->save();
+        }
+        return (string) $value;
+    }
+
+    private static function variation_attribute_value($variation, $attribute_key) {
+        $key = self::normalize_attribute_key($attribute_key);
+        $attributes = $variation->get_attributes();
+        if (array_key_exists($key, $attributes)) return (string) $attributes[$key];
+        if (array_key_exists('attribute_' . $key, $attributes)) return (string) $attributes['attribute_' . $key];
+        return '';
+    }
+
+    private static function variation_display_name($variation) {
+        $attributes = $variation->get_attributes();
+        if (empty($attributes)) return $variation->get_name();
+        $key = array_key_first($attributes);
+        $value = (string) $attributes[$key];
+        if (taxonomy_exists($key)) {
+            $term = get_term_by('slug', $value, $key);
+            if ($term && !is_wp_error($term)) return (string) $term->name;
+        }
+        return $value !== '' ? $value : $variation->get_name();
+    }
+
+    private static function validate_variation_combination($product, $attribute_key, $attribute_value, $exclude_variation_id = 0) {
+        $key = self::normalize_attribute_key($attribute_key);
+        foreach ($product->get_children() as $child_id) {
+            if ((int) $child_id === (int) $exclude_variation_id) continue;
+            $child = wc_get_product($child_id);
+            if (!$child instanceof WC_Product_Variation) continue;
+            if (self::variation_attribute_value($child, $key) === (string) $attribute_value) {
+                return self::response_error('duplicate_variation', 'این نوع سیستم قبلاً برای این گیمنت ساخته شده است.', 409);
+            }
+        }
+        return true;
+    }
+
+    public static function get_systems($request) {
+        $user = self::authenticate($request);
+        if (is_wp_error($user)) return $user;
+        $product = self::product_access($user, $request->get_param('product_id'));
+        if (is_wp_error($product)) return $product;
+        $available = self::require_system_catalog();
+        if (is_wp_error($available)) return $available;
+
+        $product_id = (int) $product->get_id();
+        $configuration = LOBIX_Game_Systems_Manager::get_product_configuration($product_id);
+        $variation_data = array();
+        foreach ((array) ($configuration['variations'] ?? array()) as $item) {
+            if (is_array($item) && !empty($item['variation_id'])) {
+                $variation_data[(int) $item['variation_id']] = $item;
+            }
+        }
+
+        $variations = array();
+        if ($product->is_type('variable')) {
+            foreach ($product->get_children() as $variation_id) {
+                $variation = wc_get_product($variation_id);
+                if (!$variation instanceof WC_Product_Variation) continue;
+                $item = $variation_data[(int) $variation_id] ?? array();
+                $attributes = array();
+                foreach ($variation->get_attributes() as $key => $value) {
+                    $key = self::normalize_attribute_key($key);
+                    $display_value = (string) $value;
+                    if (taxonomy_exists($key)) {
+                        $term = get_term_by('slug', $display_value, $key);
+                        if ($term && !is_wp_error($term)) $display_value = (string) $term->name;
+                    }
+                    $attributes[] = array('key' => $key, 'value' => $display_value);
+                }
+                $numbers = isset($item['numbers']) && is_array($item['numbers']) ? $item['numbers'] : array();
+                $variations[] = array(
+                    'variation_id' => (int) $variation_id,
+                    'name' => self::variation_display_name($variation),
+                    'count' => max(1, min(100, absint($item['count'] ?? 1))),
+                    'attributes' => $attributes,
+                    'system_names' => array_values(array_map('strval', $numbers)),
+                    'game_ids' => array_values(array_map('absint', (array) ($item['game_ids'] ?? array()))),
+                );
+            }
+        }
+
+        $product_game_ids = get_post_meta($product_id, '_lobix_product_games_v2', true);
+        $product_game_ids = is_array($product_game_ids) ? array_values(array_unique(array_map('absint', $product_game_ids))) : array();
+        $games = array();
+        foreach ($product_game_ids as $game_id) {
+            $game = get_post($game_id);
+            if (!$game || $game->post_type !== 'lobix_game' || $game->post_status !== 'publish') continue;
+            $games[] = array('id' => (int) $game->ID, 'name' => (string) $game->post_title);
+        }
+
+        return self::json_ok(array(
+            'product_id' => $product_id,
+            'variations' => $variations,
+            'games' => $games,
+        ));
+    }
+
+    public static function save_systems($request) {
+        $user = self::authenticate($request);
+        if (is_wp_error($user)) return $user;
+        $product = self::product_access($user, $request->get_param('product_id'));
+        if (is_wp_error($product)) return $product;
+        $available = self::require_system_catalog();
+        if (is_wp_error($available)) return $available;
+
+        $product_id = (int) $product->get_id();
+        $variation_id = absint($request->get_param('variation_id'));
+        $variation = wc_get_product($variation_id);
+        if (!$variation instanceof WC_Product_Variation ||
+            (int) $variation->get_parent_id() !== $product_id) {
+            return self::response_error('invalid_variation', 'نوع سیستم انتخاب‌شده متعلق به این گیمنت نیست.', 422);
+        }
+
+        $count_raw = $request->get_param('count');
+        if (!is_numeric($count_raw) || (int) $count_raw < 1 || (int) $count_raw > 100) {
+            return self::response_error('invalid_system_count', 'تعداد سیستم باید بین ۱ تا ۱۰۰ باشد.', 422);
+        }
+        $count = (int) $count_raw;
+
+        $names = self::normalize_system_names($request->get_param('system_names'));
+        if (is_wp_error($names)) return $names;
+        if (count($names) !== $count) {
+            return self::response_error('system_count_mismatch', 'تعداد نام سیستم‌ها باید با تعداد سیستم‌ها برابر باشد.', 422);
+        }
+
+        $game_ids = self::normalize_product_game_ids($product_id, $request->get_param('game_ids'));
+        if (is_wp_error($game_ids)) return $game_ids;
+
+        $variation_name = sanitize_text_field(trim((string) $request->get_param('variation_name')));
+        $attribute_key = self::normalize_attribute_key($request->get_param('attribute_key'));
+        if ($variation_name !== '') {
+            if ($attribute_key === '' || self::variation_attribute_value($variation, $attribute_key) === '') {
+                return self::response_error('invalid_variation_attribute', 'ویژگی نوع سیستم برای تغییر نام مشخص نیست.', 422);
+            }
+            $new_value = self::ensure_product_attribute_value($product, $attribute_key, $variation_name);
+            if (is_wp_error($new_value)) return $new_value;
+            $duplicate = self::validate_variation_combination($product, $attribute_key, $new_value, $variation_id);
+            if (is_wp_error($duplicate)) return $duplicate;
+            $attributes = $variation->get_attributes();
+            $attributes[$attribute_key] = $new_value;
+            $variation->set_attributes($attributes);
+            $variation->save();
+        }
+
+        update_post_meta($variation_id, '_lobix_system_count_v2', $count);
+        update_post_meta($variation_id, '_lobix_system_numbers_v2', implode(',', $names));
+        update_post_meta($variation_id, '_lobix_variation_games_v2', $game_ids);
+
+        if (function_exists('wc_delete_product_transients')) {
+            wc_delete_product_transients($product_id);
+            wc_delete_product_transients($variation_id);
+        }
+        clean_post_cache($product_id);
+
+        if (has_action('lobix_gsm_product_configuration_saved')) {
+            $updated_configuration = LOBIX_Game_Systems_Manager::get_product_configuration($product_id);
+            do_action('lobix_gsm_product_configuration_saved', $product_id, $updated_configuration);
+        }
+
+        return self::json_ok(array(
+            'saved' => true,
+            'product_id' => $product_id,
+            'variation_id' => $variation_id,
+            'count' => $count,
+            'system_names' => $names,
+            'game_ids' => $game_ids,
+        ));
+    }
+
+    public static function create_system_variation($request) {
+        $user = self::authenticate($request);
+        if (is_wp_error($user)) return $user;
+        $product = self::product_access($user, $request->get_param('product_id'));
+        if (is_wp_error($product)) return $product;
+        $available = self::require_system_catalog();
+        if (is_wp_error($available)) return $available;
+        if (!$product->is_type('variable')) {
+            return self::response_error('variable_product_required', 'برای ساخت نوع سیستم جدید، محصول گیمنت باید متغیر باشد.', 422);
+        }
+
+        $product_id = (int) $product->get_id();
+        $source_id = absint($request->get_param('source_variation_id'));
+        $source = wc_get_product($source_id);
+        if (!$source instanceof WC_Product_Variation ||
+            (int) $source->get_parent_id() !== $product_id) {
+            return self::response_error('invalid_source_variation', 'نوع سیستم مبنا متعلق به این گیمنت نیست.', 422);
+        }
+
+        $attribute_key = self::normalize_attribute_key($request->get_param('attribute_key'));
+        $name = sanitize_text_field(trim((string) $request->get_param('name')));
+        if ($attribute_key === '' || self::variation_attribute_value($source, $attribute_key) === '') {
+            return self::response_error('invalid_variation_attribute', 'ویژگی نوع سیستم مبنا معتبر نیست.', 422);
+        }
+        if ($name === '') {
+            return self::response_error('missing_variation_name', 'نام نوع سیستم جدید الزامی است.', 422);
+        }
+        $count_raw = $request->get_param('count');
+        if (!is_numeric($count_raw) || (int) $count_raw < 1 || (int) $count_raw > 100) {
+            return self::response_error('invalid_system_count', 'تعداد سیستم باید بین ۱ تا ۱۰۰ باشد.', 422);
+        }
+        $count = (int) $count_raw;
+
+        $names = self::normalize_system_names($request->get_param('system_names'));
+        if (is_wp_error($names)) return $names;
+        if (count($names) !== $count) {
+            return self::response_error('system_count_mismatch', 'تعداد نام سیستم‌ها باید با تعداد سیستم‌ها برابر باشد.', 422);
+        }
+        $game_ids = self::normalize_product_game_ids($product_id, $request->get_param('game_ids'));
+        if (is_wp_error($game_ids)) return $game_ids;
+
+        $attribute_value = self::ensure_product_attribute_value($product, $attribute_key, $name);
+        if (is_wp_error($attribute_value)) return $attribute_value;
+        $duplicate = self::validate_variation_combination($product, $attribute_key, $attribute_value);
+        if (is_wp_error($duplicate)) return $duplicate;
+
+        $attributes = $source->get_attributes();
+        $attributes[$attribute_key] = $attribute_value;
+
+        try {
+            $variation = new WC_Product_Variation();
+            $variation->set_parent_id($product_id);
+            $variation->set_attributes($attributes);
+            $variation->set_status('publish');
+            $variation->set_regular_price((string) $source->get_regular_price());
+            $variation->set_sale_price((string) $source->get_sale_price());
+            $variation->set_virtual($source->get_virtual());
+            $variation->set_downloadable($source->get_downloadable());
+            $variation_id = $variation->save();
+            if (!$variation_id) {
+                return self::response_error('variation_create_failed', 'ساخت نوع سیستم جدید در ووکامرس انجام نشد.', 500);
+            }
+        } catch (Throwable $e) {
+            return self::response_error('variation_create_failed', 'ساخت نوع سیستم جدید در ووکامرس انجام نشد.', 500);
+        }
+
+        update_post_meta($variation_id, '_lobix_system_count_v2', $count);
+        update_post_meta($variation_id, '_lobix_system_numbers_v2', implode(',', $names));
+        update_post_meta($variation_id, '_lobix_variation_games_v2', $game_ids);
+
+        if (function_exists('wc_delete_product_transients')) {
+            wc_delete_product_transients($product_id);
+            wc_delete_product_transients($variation_id);
+        }
+        clean_post_cache($product_id);
+
+        if (has_action('lobix_gsm_product_configuration_saved')) {
+            $updated_configuration = LOBIX_Game_Systems_Manager::get_product_configuration($product_id);
+            do_action('lobix_gsm_product_configuration_saved', $product_id, $updated_configuration);
+        }
+
+        return self::json_ok(array(
+            'created' => true,
+            'product_id' => $product_id,
+            'variation_id' => (int) $variation_id,
+            'name' => $name,
+            'count' => $count,
+            'system_names' => $names,
+            'game_ids' => $game_ids,
+        ));
+    }
+
+    public static function create_game($request) {
+        $user = self::authenticate($request);
+        if (is_wp_error($user)) return $user;
+        $product = self::product_access($user, $request->get_param('product_id'));
+        if (is_wp_error($product)) return $product;
+        $available = self::require_system_catalog();
+        if (is_wp_error($available)) return $available;
+
+        $name = sanitize_text_field(trim((string) $request->get_param('name')));
+        if ($name === '') {
+            return self::response_error('missing_game_name', 'نام بازی الزامی است.', 422);
+        }
+        if (function_exists('mb_substr')) $name = mb_substr($name, 0, 100);
+        else $name = substr($name, 0, 100);
+
+        $existing = get_posts(array(
+            'post_type' => 'lobix_game',
+            'post_status' => 'publish',
+            'title' => $name,
+            'numberposts' => 1,
+            'suppress_filters' => true,
+        ));
+        if (!empty($existing)) {
+            $game_id = (int) $existing[0]->ID;
+            $created = false;
+        } else {
+            $game_id = wp_insert_post(array(
+                'post_type' => 'lobix_game',
+                'post_status' => 'publish',
+                'post_title' => $name,
+                'post_author' => (int) $user->ID,
+            ), true);
+            if (is_wp_error($game_id) || !$game_id) {
+                return self::response_error('game_create_failed', 'ثبت بازی جدید انجام نشد.', 500);
+            }
+            $game_id = (int) $game_id;
+            $created = true;
+        }
+
+        $game_ids = get_post_meta($product->get_id(), '_lobix_product_games_v2', true);
+        $game_ids = is_array($game_ids) ? array_map('absint', $game_ids) : array();
+        $game_ids[] = $game_id;
+        update_post_meta($product->get_id(), '_lobix_product_games_v2', array_values(array_unique($game_ids)));
+        clean_post_cache($product->get_id());
+
+        return self::json_ok(array(
+            'created' => $created,
+            'product_id' => (int) $product->get_id(),
+            'game' => array('id' => $game_id, 'name' => $name),
+        ));
     }
 
     private static function booking_interval($product_id, $date, $start_time, $duration) {
