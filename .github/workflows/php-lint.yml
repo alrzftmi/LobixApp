@@ -1,0 +1,28 @@
+name: PHP Plugin Syntax
+
+on:
+  push:
+    branches:
+      - main
+      - fix/stage2-settings-api-2027-01
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  php-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          coverage: none
+      - name: Lint LOBIX plugins
+        run: |
+          php -l API.php
+          php -l lobix-settings-extension.php
+          php -l lobix-communication-hub.php
+          php -l lobix-game-catalog-systems.php
